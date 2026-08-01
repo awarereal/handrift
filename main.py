@@ -27,15 +27,18 @@ Install:
     pip install -r requirements.txt   # mediapipe must stay < 0.10.30
 
 Run:
-    python main.py
+    python main.py [--camera N] [--no-mirror]
 
 Controls:
-    q       quit
+    q, Esc  quit (closing the window works too)
+    space   hold the current frame
+    p       step to the next palette
     [ / ]   shrink / grow the hand overlay
     - / =   dot size down / up
     t       toggle tilt (perspective on/off)
 """
 
+import argparse
 import time
 from dataclasses import dataclass, field
 
@@ -64,6 +67,10 @@ SPOTLIGHT_BASE_RADIUS = 95
 SPOTLIGHT_SPREAD_GAIN = 0.9
 
 PALETTE_PERIOD = 9.0
+PALETTE_STEP_TAU = 0.35           # s, how fast a manual palette step catches up
+PALETTE_SHIFT = 0.0               # eased offset into the palette cycle
+PALETTE_TARGET = 0.0              # where the p key has asked it to go
+PAUSED = False                    # holding the last composed frame
 
 # Kinematic tracking (One Euro filter) --------------------------------------
 # Tuning rule: jitter while holding still -> lower EURO_MIN_CUTOFF;
@@ -219,7 +226,10 @@ def _smoothstep(x):
 
 def riso_colors(t):
     n = len(RISO_PALETTES)
-    pos = (t / PALETTE_PERIOD) % n
+    # PALETTE_SHIFT lets the p key skip ahead. It is eased toward its target
+    # rather than jumped, so a manual step runs through the same crossfade the
+    # automatic cycle uses, only faster.
+    pos = ((t + PALETTE_SHIFT) / PALETTE_PERIOD) % n
     i = int(pos)
     f = _smoothstep(pos - i)
     (ink_a, paper_a) = RISO_PALETTES[i]
@@ -816,16 +826,26 @@ def new_rift_state():
         "prev_sig": (0, ()),
         "hand_ui": {},                            # label -> eased indicator state
         "telemetry": {},                          # label -> (x, y, speed, is_open)
+        "fps": 0.0,                               # smoothed, from unclamped dt
+        "paused": False,
     }
 
 
 def update_rift_state(state, hand_states, t, dt):
     """Pure math, no drawing: smoothed focus/energy, state-change flash,
     idle heal, per-hand indicator eases. Framerate-independent."""
+    raw_dt = float(dt)
     dt = float(np.clip(dt, 1.0 / 120.0, 1.0 / 15.0))
 
     def ease(cur, target, tau):
         return cur + (target - cur) * (1.0 - np.exp(-dt / tau))
+
+    # Measured from the UNCLAMPED dt. The clamp above keeps the animation sane
+    # through a stall, but a framerate readout that hides stalls is useless --
+    # it would floor at 15 no matter how bad things got.
+    if raw_dt > 0:
+        inst = 1.0 / raw_dt
+        state["fps"] = inst if state["fps"] <= 0 else float(ease(state["fps"], inst, 0.5))
 
     if hand_states:
         pts = np.array([h.pos for h in hand_states], dtype=np.float32)
@@ -1018,10 +1038,17 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
         y0 = int(round(ui["y"]))
         cv2.rectangle(canvas, (135, y0), (145, y0 + 36), CHROME_MID, -1)
 
-    # Elapsed time, top of the rail.
+    # Elapsed time and framerate, top of the rail.
     mm, ss = divmod(int(t), 60)
     cv2.putText(canvas, f"t {mm:02d}:{ss:02d}", (96, 108), _FONT, 1.0,
                 CHROME_LO, 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"fps {min(int(round(state['fps'])), 999):03d}",
+                (96, 126), _FONT, 1.0, CHROME_LO, 1, cv2.LINE_AA)
+
+    # Held frame: say so, or a frozen picture just looks like a hang.
+    if state["paused"]:
+        cv2.putText(canvas, "HOLD", (1380, 41), _FONT, 1.0,
+                    CHROME_HI, 1, cv2.LINE_AA)
 
     return canvas
 
@@ -1059,10 +1086,14 @@ def window_closed(name):
 
 def handle_key(key):
     """Apply a runtime control. Returns False when it is time to quit."""
-    global SIZE_MULT, DOT_CELL, TILT_ON
-    if key == ord('q'):
+    global SIZE_MULT, DOT_CELL, TILT_ON, PALETTE_TARGET, PAUSED
+    if key in (ord('q'), 27):        # q or Esc
         return False
-    if key == ord('['):
+    if key == ord(' '):
+        PAUSED = not PAUSED
+    elif key == ord('p'):
+        PALETTE_TARGET += PALETTE_PERIOD
+    elif key == ord('['):
         SIZE_MULT = max(0.4, SIZE_MULT - 0.1)
     elif key == ord(']'):
         SIZE_MULT = min(2.5, SIZE_MULT + 0.1)
@@ -1077,20 +1108,37 @@ def handle_key(key):
     return True
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Hand-reactive thermal / halftone webcam filter.")
+    parser.add_argument("--camera", type=int, default=0, metavar="N",
+                        help="camera index to open (default: 0)")
+    parser.add_argument("--no-mirror", action="store_true",
+                        help="don't flip the feed horizontally")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    global PALETTE_SHIFT
+    args = parse_args(argv)
+
     hands = mp_hands.Hands(
         max_num_hands=2,
         model_complexity=1,             # full model: ~8-12ms on M2, much steadier tips
         min_detection_confidence=0.6,   # fewer false palms stealing a hand slot
         min_tracking_confidence=0.5,    # NOT higher: forcing re-detection causes snaps
     )
-    cap = open_camera()
+    cap = open_camera(args.camera)
     cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WIN_NAME, 1280, 736)  # fits a 13" screen; buffer stays 1600x920
 
     tracker = HandTracker()
     rift_state = new_rift_state()
     trail_prev = None
+    # Seeded so the pause branch has something coherent to hold if the very
+    # first frames are paused.
+    output, t = None, 0.0
+    ink_color, paper_color = riso_colors(0.0)
     # perf_counter, not time.time: this clock feeds the One Euro filters and
     # every ease in the interface, and a wall-clock adjustment (NTP, DST)
     # would spike all of them at once.
@@ -1098,21 +1146,39 @@ def main():
     prev_now = start_time
 
     print("Gestures: two open hands = slab | curl a fist = spotlight (tight)")
-    print("q=quit  [ ]=overlay size  - ==dot size  t=tilt")
+    print("q/Esc=quit  space=hold  p=palette  [ ]=overlay size  - ==dot size  t=tilt")
 
     try:
         while True:
+            if PAUSED:
+                # Hold the last composed frame, and hold the clock with it, so
+                # the palette and glitch phase don't jump across the pause.
+                if output is not None:
+                    rift_state["paused"] = True
+                    cv2.imshow(WIN_NAME, compose_rift(
+                        RIFT_CANVAS, output, rift_state, t, ink_color, paper_color))
+                if not handle_key(cv2.waitKey(30) & 0xFF) or window_closed(WIN_NAME):
+                    break
+                resumed = time.perf_counter()
+                start_time += resumed - prev_now
+                prev_now = resumed
+                continue
+            rift_state["paused"] = False
+
             ret, frame = cap.read()
             if not ret:
                 print("Camera stopped delivering frames -- exiting.")
                 break
 
-            frame = cv2.flip(frame, 1)
+            if not args.no_mirror:
+                frame = cv2.flip(frame, 1)
             h, w = frame.shape[:2]
             now = time.perf_counter()
             frame_dt = now - prev_now
             prev_now = now
             t = now - start_time
+            PALETTE_SHIFT += ((PALETTE_TARGET - PALETTE_SHIFT)
+                              * (1.0 - np.exp(-frame_dt / PALETTE_STEP_TAU)))
             ink_color, paper_color = riso_colors(t)
 
             # INTER_AREA: default linear aliases at a 0.5x downscale. Marking

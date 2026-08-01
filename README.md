@@ -41,6 +41,8 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ```sh
 .venv/bin/python main.py
+.venv/bin/python main.py --camera 1     # a different capture device
+.venv/bin/python main.py --no-mirror    # don't flip the feed horizontally
 ```
 
 Needs a webcam and a display; it will not run headless.
@@ -49,12 +51,16 @@ Needs a webcam and a display; it will not run headless.
 
 | Key | Action |
 | --- | --- |
-| `q` | quit |
+| `q`, `Esc` | quit |
+| `space` | hold the current frame (the interface shows `HOLD`) |
+| `p` | step to the next palette, crossfading rather than cutting |
 | `[` `]` | shrink / grow the hand overlay |
 | `-` `=` | halftone dot size down / up |
 | `t` | toggle the slab's perspective tilt |
 
-Closing the window from its title bar also quits.
+Closing the window from its title bar also quits. Live framerate is on the
+left rail under the elapsed-time readout, measured from the unclamped frame
+time so a stall actually shows.
 
 ## How it works
 

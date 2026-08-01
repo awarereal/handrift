@@ -15,13 +15,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import main as _main  # noqa: E402
 
+_MUTABLE_GLOBALS = ("SIZE_MULT", "DOT_CELL", "TILT_ON", "PAUSED",
+                    "PALETTE_SHIFT", "PALETTE_TARGET")
+
 
 @pytest.fixture
 def m():
     """The module under test, with its mutable globals restored afterwards."""
-    saved = (_main.SIZE_MULT, _main.DOT_CELL, _main.TILT_ON)
+    saved = {name: getattr(_main, name) for name in _MUTABLE_GLOBALS}
     yield _main
-    _main.SIZE_MULT, _main.DOT_CELL, _main.TILT_ON = saved
+    for name, value in saved.items():
+        setattr(_main, name, value)
     _main._dist_cache.clear()
 
 
@@ -118,7 +122,10 @@ def no_hands(i):
     return []
 
 
-def run_headless(monkeypatch, frames=4, keys=(), script=None,
+MAX_ITERATIONS = 500
+
+
+def run_headless(monkeypatch, frames=4, keys=(), script=None, argv=(),
                  window_visible=True, fail_on_frame=None):
     """Run main.main() with capture, display and mediapipe stubbed out.
 
@@ -127,12 +134,12 @@ def run_headless(monkeypatch, frames=4, keys=(), script=None,
     import cv2
 
     state = {"frames": 0, "shown": [], "released": False, "windows_destroyed": False,
-             "hands": None}
+             "hands": None, "waits": 0, "camera_args": None}
     seq = list(keys)
 
     class FakeCapture:
         def __init__(self, *a, **kw):
-            pass
+            state["camera_args"] = a
 
         def set(self, *a):
             return True
@@ -152,8 +159,14 @@ def run_headless(monkeypatch, frames=4, keys=(), script=None,
             state["released"] = True
 
     def fake_waitkey(_delay=0):
-        n = state["frames"] - 1
-        return seq[n] if 0 <= n < len(seq) else 255
+        # Counted per call, not per frame: while the loop is paused it keeps
+        # polling for keys without pulling frames, and a frame-indexed
+        # sequence would replay the same key forever.
+        n = state["waits"]
+        state["waits"] += 1
+        if n >= MAX_ITERATIONS:
+            raise AssertionError(f"loop did not exit within {MAX_ITERATIONS} iterations")
+        return seq[n] if n < len(seq) else 255
 
     def make_hands(**kw):
         state["hands"] = FakeHands(script or no_hands)
@@ -172,5 +185,5 @@ def run_headless(monkeypatch, frames=4, keys=(), script=None,
                         lambda *a, **kw: 1.0 if window_visible else 0.0)
     monkeypatch.setattr(_main.mp_hands, "Hands", make_hands)
 
-    _main.main()
+    _main.main(list(argv))
     return state

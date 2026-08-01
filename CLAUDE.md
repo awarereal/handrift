@@ -64,4 +64,9 @@ Everything is in `main.py`, organized top-to-bottom: config constants → palett
 
 - The loop exits on `q`, on the window being closed from its title bar (`window_closed`, since the close button sends no key), or when the camera stops delivering frames. Cleanup sits in a `finally` — don't move it back out, or a crash leaves the camera claimed.
 
-Keyboard controls: `q` quit, `[`/`]` overlay size, `-`/`=` halftone dot size, `t` tilt toggle.
+- `PAUSED` holds the loop *before* capture and freezes the clock (`start_time` advances with the pause) so the palette and glitch phase don't jump when it resumes. The paused branch recomposes from the retained `output`, so it needs `output`/`t`/`ink_color`/`paper_color` to be seeded before the loop.
+- A manual palette step (`p`) moves `PALETTE_TARGET`; `PALETTE_SHIFT` eases toward it in the loop and is added to `t` inside `riso_colors`, so the step runs through the existing crossfade instead of hard-cutting.
+
+CLI: `--camera N`, `--no-mirror`. `main(argv=None)` parses `sys.argv` when called with no argument, so tests must pass `main([])`.
+
+Keyboard controls: `q`/`Esc` quit, `space` hold, `p` palette step, `[`/`]` overlay size, `-`/`=` halftone dot size, `t` tilt toggle.
