@@ -1030,111 +1030,152 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
 # Setup
 # ---------------------------------------------------------------------------
 mp_hands = mp.solutions.hands
-hands = mp_hands.Hands(
-    max_num_hands=2,
-    model_complexity=1,             # full model: ~8-12ms on M2, much steadier tips
-    min_detection_confidence=0.6,   # fewer false palms stealing a hand slot
-    min_tracking_confidence=0.5,    # NOT higher: forcing re-detection causes snaps
-)
-
-cap = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
-cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # needed for 30fps HD
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
-cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-if not cap.isOpened():
-    raise SystemExit("Could not open webcam (check camera permission for your terminal "
-                     "in System Settings > Privacy & Security > Camera)")
 
 WIN_NAME = "rift // hand tracker"
-cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
-cv2.resizeWindow(WIN_NAME, 1280, 736)   # fits a 13" screen; buffer stays 1600x920
 
-tracker = HandTracker()
-rift_state = new_rift_state()
-trail_prev = None
-start_time = time.time()
-prev_now = start_time
 
-print("Gestures: two open hands = slab | curl a fist = spotlight (tight)")
-print("q=quit  [ ]=overlay size  - ==dot size  t=tilt")
+def open_camera(index=0):
+    cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # needed for 30fps HD
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        raise SystemExit(
+            f"Could not open webcam {index} (check camera permission for your "
+            "terminal in System Settings > Privacy & Security > Camera)")
+    return cap
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
 
-    frame = cv2.flip(frame, 1)
-    h, w = frame.shape[:2]
-    now = time.time()
-    frame_dt = now - prev_now
-    prev_now = now
-    t = now - start_time
-    ink_color, paper_color = riso_colors(t)
+def window_closed(name):
+    """True once the window has been closed from its title bar. Clicking the
+    close button never sends a key, so without this the loop keeps running --
+    and keeps holding the camera -- with nothing on screen."""
+    try:
+        return cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1
+    except cv2.error:
+        return True
 
-    # INTER_AREA: default linear aliases at a 0.5x downscale. Marking the RGB
-    # copy non-writeable lets the legacy solutions API skip an internal copy.
-    small = cv2.resize(frame, (0, 0), fx=PROC_SCALE, fy=PROC_SCALE,
-                       interpolation=cv2.INTER_AREA)
-    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-    rgb.flags.writeable = False
-    results = hands.process(rgb)
 
-    output = frame.copy()
-
-    # Observations keyed by handedness ("Left"/"Right") rather than list
-    # position -- mediapipe reorders the list between frames, and keying by
-    # index would swap each hand's filter history onto the other one.
-    obs_entries = []
-    if results.multi_hand_landmarks:
-        for i, hand in enumerate(results.multi_hand_landmarks):
-            label = None
-            if results.multi_handedness and i < len(results.multi_handedness):
-                label = results.multi_handedness[i].classification[0].label
-            lm = hand.landmark
-            obs_entries.append((label or f"hand{i}", {
-                "centroid": fingertip_centroid(lm, w, h),
-                "index_tip": landmark_pt(lm, INDEX_TIP_ID, w, h),
-                "spread": fingertip_spread(lm, w, h),
-                "extended": count_extended(lm, w, h),
-            }))
-    observations = assign_labels(obs_entries, tracker)
-    tracked = tracker.update(observations, now)
-    hand_states = sorted(tracked.values(), key=lambda hs: hs.label)
-
-    if len(hand_states) >= 2 and all(hs.is_open for hs in hand_states[:2]):
-        # Both hands open -> the slab stretches between the index tips.
-        draw_slab(frame, output, hand_states[0], hand_states[1], w, h,
-                  ink_color, paper_color, t)
-    else:
-        # Anything curled -> one spotlight per hand, sized by its gesture.
-        for hs in hand_states:
-            draw_spotlight(frame, output, hs, w, h, ink_color, paper_color, t)
-
-    output = apply_trails(output, trail_prev)
-    trail_prev = output.copy()
-
-    update_rift_state(rift_state, hand_states, t, frame_dt)
-    display = compose_rift(RIFT_CANVAS, output, rift_state, t,
-                           ink_color, paper_color)
-    cv2.imshow(WIN_NAME, display)
-
-    key = cv2.waitKey(1) & 0xFF
+def handle_key(key):
+    """Apply a runtime control. Returns False when it is time to quit."""
+    global SIZE_MULT, DOT_CELL, TILT_ON
     if key == ord('q'):
-        break
-    elif key == ord('['):
+        return False
+    if key == ord('['):
         SIZE_MULT = max(0.4, SIZE_MULT - 0.1)
     elif key == ord(']'):
         SIZE_MULT = min(2.5, SIZE_MULT + 0.1)
     elif key == ord('-'):
         DOT_CELL = max(3, DOT_CELL - 1)
-        _dist_cache.clear()
+        _dist_cache.clear()          # memoized distance field is keyed on pitch
     elif key == ord('='):
         DOT_CELL = min(20, DOT_CELL + 1)
         _dist_cache.clear()
     elif key == ord('t'):
         TILT_ON = not TILT_ON
+    return True
 
-cap.release()
-cv2.destroyAllWindows()
-hands.close()
+
+def main():
+    hands = mp_hands.Hands(
+        max_num_hands=2,
+        model_complexity=1,             # full model: ~8-12ms on M2, much steadier tips
+        min_detection_confidence=0.6,   # fewer false palms stealing a hand slot
+        min_tracking_confidence=0.5,    # NOT higher: forcing re-detection causes snaps
+    )
+    cap = open_camera()
+    cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WIN_NAME, 1280, 736)  # fits a 13" screen; buffer stays 1600x920
+
+    tracker = HandTracker()
+    rift_state = new_rift_state()
+    trail_prev = None
+    # perf_counter, not time.time: this clock feeds the One Euro filters and
+    # every ease in the interface, and a wall-clock adjustment (NTP, DST)
+    # would spike all of them at once.
+    start_time = time.perf_counter()
+    prev_now = start_time
+
+    print("Gestures: two open hands = slab | curl a fist = spotlight (tight)")
+    print("q=quit  [ ]=overlay size  - ==dot size  t=tilt")
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                print("Camera stopped delivering frames -- exiting.")
+                break
+
+            frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+            now = time.perf_counter()
+            frame_dt = now - prev_now
+            prev_now = now
+            t = now - start_time
+            ink_color, paper_color = riso_colors(t)
+
+            # INTER_AREA: default linear aliases at a 0.5x downscale. Marking
+            # the RGB copy non-writeable lets the legacy solutions API skip an
+            # internal copy.
+            small = cv2.resize(frame, (0, 0), fx=PROC_SCALE, fy=PROC_SCALE,
+                               interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            rgb.flags.writeable = False
+            results = hands.process(rgb)
+
+            output = frame.copy()
+
+            # Observations keyed by handedness ("Left"/"Right") rather than
+            # list position -- mediapipe reorders the list between frames, and
+            # keying by index would swap each hand's filter history onto the
+            # other one.
+            obs_entries = []
+            if results.multi_hand_landmarks:
+                for i, hand in enumerate(results.multi_hand_landmarks):
+                    label = None
+                    if results.multi_handedness and i < len(results.multi_handedness):
+                        label = results.multi_handedness[i].classification[0].label
+                    lm = hand.landmark
+                    obs_entries.append((label or f"hand{i}", {
+                        "centroid": fingertip_centroid(lm, w, h),
+                        "index_tip": landmark_pt(lm, INDEX_TIP_ID, w, h),
+                        "spread": fingertip_spread(lm, w, h),
+                        "extended": count_extended(lm, w, h),
+                    }))
+            observations = assign_labels(obs_entries, tracker)
+            tracked = tracker.update(observations, now)
+            hand_states = sorted(tracked.values(), key=lambda hs: hs.label)
+
+            if len(hand_states) >= 2 and all(hs.is_open for hs in hand_states[:2]):
+                # Both hands open -> the slab stretches between the index tips.
+                draw_slab(frame, output, hand_states[0], hand_states[1], w, h,
+                          ink_color, paper_color, t)
+            else:
+                # Anything curled -> one spotlight per hand, sized by gesture.
+                for hs in hand_states:
+                    draw_spotlight(frame, output, hs, w, h,
+                                   ink_color, paper_color, t)
+
+            output = apply_trails(output, trail_prev)
+            trail_prev = output.copy()
+
+            update_rift_state(rift_state, hand_states, t, frame_dt)
+            display = compose_rift(RIFT_CANVAS, output, rift_state, t,
+                                   ink_color, paper_color)
+            cv2.imshow(WIN_NAME, display)
+
+            if not handle_key(cv2.waitKey(1) & 0xFF) or window_closed(WIN_NAME):
+                break
+    except KeyboardInterrupt:
+        print()
+    finally:
+        # Runs on exceptions too: without it a crash mid-loop leaves the camera
+        # claimed and the mediapipe graph open until the process is killed.
+        cap.release()
+        cv2.destroyAllWindows()
+        hands.close()
+
+
+if __name__ == "__main__":
+    main()
