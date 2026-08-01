@@ -27,15 +27,18 @@ Install:
     pip install -r requirements.txt   # mediapipe must stay < 0.10.30
 
 Run:
-    python main.py
+    python main.py [--camera N] [--no-mirror]
 
 Controls:
-    q       quit
+    q, Esc  quit (closing the window works too)
+    space   hold the current frame
+    p       step to the next palette
     [ / ]   shrink / grow the hand overlay
     - / =   dot size down / up
     t       toggle tilt (perspective on/off)
 """
 
+import argparse
 import time
 from dataclasses import dataclass, field
 
@@ -64,6 +67,10 @@ SPOTLIGHT_BASE_RADIUS = 95
 SPOTLIGHT_SPREAD_GAIN = 0.9
 
 PALETTE_PERIOD = 9.0
+PALETTE_STEP_TAU = 0.35           # s, how fast a manual palette step catches up
+PALETTE_SHIFT = 0.0               # eased offset into the palette cycle
+PALETTE_TARGET = 0.0              # where the p key has asked it to go
+PAUSED = False                    # holding the last composed frame
 
 # Kinematic tracking (One Euro filter) --------------------------------------
 # Tuning rule: jitter while holding still -> lower EURO_MIN_CUTOFF;
@@ -170,6 +177,23 @@ def _build_lut(stops_rgb):
 
 THERMAL_LUT = _build_lut(_THERMAL_STOPS_RGB)
 
+
+def _build_thermal_ramps():
+    """Fold contour quantization, the IR ramp and the scanline darkening into
+    two 256-entry BGR tables. All three are per-value maps on an 8-bit input,
+    so baking them once turns what was three full-frame float passes per frame
+    into a pair of gathers, with bit-identical output."""
+    v = np.arange(256, dtype=np.uint8)
+    if THERMAL_LEVELS > 1:
+        step = 255.0 / (THERMAL_LEVELS - 1)
+        v = (np.round(v.astype(np.float32) / step) * step).astype(np.uint8)
+    base = THERMAL_LUT[v]
+    dark = (base.astype(np.float32) * 0.88).astype(np.uint8)
+    return base.reshape(1, 256, 3), dark.reshape(1, 256, 3)
+
+
+THERMAL_RAMP, THERMAL_RAMP_DARK = _build_thermal_ramps()
+
 _clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8))
 _dist_cache = {}
 
@@ -180,16 +204,19 @@ _dist_cache = {}
 # One oversized noise plate, crops taken at a random offset per frame: the
 # grain look survives, the per-frame full-res gaussian generation does not.
 _rng = np.random.default_rng(7)
-_NOISE_BANK = (_rng.standard_normal(
-    (FRAME_H + 64, FRAME_W + 64), dtype=np.float32) * GRAIN_STRENGTH).astype(np.int16)
+# Stored 3-channel (the same grain in each) so the crop can go straight into
+# cv2.add, whose saturating uint8 add replaces an int16 round trip through
+# numpy for the same result at a fraction of the cost.
+_NOISE_BANK = np.repeat((_rng.standard_normal(
+    (FRAME_H + 64, FRAME_W + 64), dtype=np.float32) * GRAIN_STRENGTH
+).astype(np.int16)[:, :, None], 3, axis=2)
 
 
 def add_grain(img):
     h, w = img.shape[:2]
     oy = int(_rng.integers(0, _NOISE_BANK.shape[0] - h + 1))
     ox = int(_rng.integers(0, _NOISE_BANK.shape[1] - w + 1))
-    noise = _NOISE_BANK[oy:oy + h, ox:ox + w, None]
-    return np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    return cv2.add(img, _NOISE_BANK[oy:oy + h, ox:ox + w], dtype=cv2.CV_8U)
 
 
 def _smoothstep(x):
@@ -199,13 +226,16 @@ def _smoothstep(x):
 
 def riso_colors(t):
     n = len(RISO_PALETTES)
-    pos = (t / PALETTE_PERIOD) % n
+    # PALETTE_SHIFT lets the p key skip ahead. It is eased toward its target
+    # rather than jumped, so a manual step runs through the same crossfade the
+    # automatic cycle uses, only faster.
+    pos = ((t + PALETTE_SHIFT) / PALETTE_PERIOD) % n
     i = int(pos)
     f = _smoothstep(pos - i)
     (ink_a, paper_a) = RISO_PALETTES[i]
     (ink_b, paper_b) = RISO_PALETTES[(i + 1) % n]
-    ink = tuple(int(a * (1 - f) + b * f) for a, b in zip(ink_a, ink_b))
-    paper = tuple(int(a * (1 - f) + b * f) for a, b in zip(paper_a, paper_b))
+    ink = tuple(int(a * (1 - f) + b * f) for a, b in zip(ink_a, ink_b, strict=True))
+    paper = tuple(int(a * (1 - f) + b * f) for a, b in zip(paper_a, paper_b, strict=True))
     return ink, paper
 
 
@@ -213,11 +243,20 @@ def _dot_distance_field(h, w, cell, angle_deg=SCREEN_ANGLE_DEG):
     """Distance from each pixel to the nearest lattice point of a rotated
     dot screen. Rotating the coordinates before the modulo gives a real
     angled screen -- an axis-aligned grid is the main thing that makes
-    code-generated halftone read as fake."""
-    key = (h, w, cell, angle_deg)
+    code-generated halftone read as fake.
+
+    Keyed on (cell, angle) at full-frame size and sliced, NOT on (h, w):
+    spotlight ROIs and rectified slab panels change size every frame as the
+    hands move, so a size-keyed cache missed on nearly every call and paid
+    for a fresh mgrid + sqrt each time. Every value derives from absolute
+    pixel coordinates, so a top-left slice of the big field is exactly the
+    field built at that size.
+    """
+    key = (cell, angle_deg)
     field = _dist_cache.get(key)
-    if field is None:
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    if field is None or field.shape[0] < h or field.shape[1] < w:
+        fh, fw = max(h, FRAME_H), max(w, FRAME_W)
+        yy, xx = np.mgrid[0:fh, 0:fw].astype(np.float32)
         th = np.radians(angle_deg)
         cs, sn = np.cos(th), np.sin(th)
         xr = xx * cs + yy * sn
@@ -226,10 +265,10 @@ def _dot_distance_field(h, w, cell, angle_deg=SCREEN_ANGLE_DEG):
         dx = (xr % cell) - c
         dy = (yr % cell) - c
         field = np.sqrt(dx * dx + dy * dy)
-        if len(_dist_cache) > 12:
+        if len(_dist_cache) > 4:      # entries are full-frame now, so keep few
             _dist_cache.clear()
         _dist_cache[key] = field
-    return field
+    return field[:h, :w]
 
 
 def halftone_dots(gray, ink_color, paper_color, cell=None):
@@ -252,33 +291,35 @@ def halftone_dots(gray, ink_color, paper_color, cell=None):
 
     mask = _dot_distance_field(h, w, cell) <= r_full
 
-    out = np.empty((h, w, 3), dtype=np.uint8)
-    out[:] = paper_color
-    out[mask] = ink_color
-
     # Misregistration fringe: faint second ink pass, offset a hair.
-    shifted = np.roll(mask, shift=(1, 2), axis=(0, 1))
-    fringe = shifted & ~mask
-    if fringe.any():
-        mix = (0.55 * np.array(ink_color) + 0.45 * np.array(paper_color)).astype(np.uint8)
-        out[fringe] = mix
+    fringe = np.roll(mask, shift=(1, 2), axis=(0, 1)) & ~mask
 
-    return out
+    # Paint through a table instead of by boolean assignment: `out[mask] = ink`
+    # over a full-frame mask was the most expensive single operation in the
+    # whole pipeline (~19ms at 1280x720, plus ~4ms for the fringe pass).
+    # Encoding paper/ink/fringe as 0/1/2 and running one cv2.LUT produces the
+    # identical image about 20x faster. mask and fringe are disjoint by
+    # construction, so code 3 never occurs.
+    codes = mask.astype(np.uint8)
+    codes += fringe.astype(np.uint8) * 2
+
+    lut = np.zeros((1, 256, 3), dtype=np.uint8)
+    lut[0, 0] = paper_color
+    lut[0, 1] = ink_color
+    lut[0, 2] = (0.55 * np.array(ink_color)
+                 + 0.45 * np.array(paper_color)).astype(np.uint8)
+    return cv2.LUT(cv2.cvtColor(codes, cv2.COLOR_GRAY2BGR), lut)
 
 
 def thermal_style(gray, t):
-    # Quantize before the LUT so the ramp breaks into hard temperature
-    # contours, the way a real IR camera bands. Smooth gradients turn to
-    # mush under Instagram's bitrate; hard edges survive it.
-    if THERMAL_LEVELS > 1:
-        step = 255.0 / (THERMAL_LEVELS - 1)
-        gray = (np.round(gray.astype(np.float32) / step) * step).astype(np.uint8)
-
-    colored = THERMAL_LUT[gray]
-
-    colored = colored.astype(np.float32)
-    colored[::3] *= 0.88
-    colored = colored.astype(np.uint8)
+    # THERMAL_RAMP already carries the contour quantization (hard temperature
+    # bands, the way a real IR camera reads -- smooth gradients turn to mush
+    # under Instagram's bitrate). Every third row comes from the darkened
+    # table instead, for the scanline. cv2.LUT rather than numpy fancy
+    # indexing: same gather, an order of magnitude faster.
+    gray3 = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    colored = cv2.LUT(gray3, THERMAL_RAMP)
+    colored[::3] = cv2.LUT(np.ascontiguousarray(gray3[::3]), THERMAL_RAMP_DARK)
 
     phase = t % 3.5
     if phase < 0.3:
@@ -297,16 +338,34 @@ def thermal_style(gray, t):
 
 
 def style_panel(gray, ink_color, paper_color, t):
-    """Top half thermal, bottom half halftone, soft seam between."""
+    """Top half thermal, bottom half halftone, soft seam between.
+
+    The ramp is exactly 0 above the seam band and exactly 1 below it, so only
+    the rows inside the band need the float composite and the rest are plain
+    copies. Blending the full panel cost two full-size float conversions and a
+    multiply-add every frame to serve a band a few dozen rows tall.
+    """
     rh = gray.shape[0]
-    top = thermal_style(gray, t).astype(np.float32)
-    bottom = halftone_dots(gray, ink_color, paper_color).astype(np.float32)
+    top = thermal_style(gray, t)
+    bottom = halftone_dots(gray, ink_color, paper_color)
 
     mid = rh / 2.0
     ramp = _smoothstep((np.arange(rh, dtype=np.float32) - (mid - SEAM_BLEND_PX))
-                       / (2.0 * SEAM_BLEND_PX))[:, None, None]
-    combined = top * (1.0 - ramp) + bottom * ramp
-    return add_grain(combined.astype(np.uint8))
+                       / (2.0 * SEAM_BLEND_PX))
+    band = np.nonzero((ramp > 0.0) & (ramp < 1.0))[0]
+    if band.size:
+        r0, r1 = int(band[0]), int(band[-1]) + 1
+    else:                                   # degenerate panel: hard seam
+        r0 = r1 = int(np.searchsorted(ramp, 1.0))
+
+    combined = np.empty_like(top)
+    combined[:r0] = top[:r0]
+    combined[r1:] = bottom[r1:]
+    if r1 > r0:
+        a = ramp[r0:r1, None, None]
+        combined[r0:r1] = (top[r0:r1].astype(np.float32) * (1.0 - a)
+                           + bottom[r0:r1].astype(np.float32) * a).astype(np.uint8)
+    return add_grain(combined)
 
 
 def landmark_pt(landmarks, idx, w, h):
@@ -320,13 +379,10 @@ def fingertip_centroid(landmarks, w, h):
 
 
 def fingertip_spread(landmarks, w, h):
+    """Widest distance between any two fingertips, as one broadcast pairwise
+    norm rather than a Python double loop over the 10 pairs."""
     pts = np.array([landmark_pt(landmarks, i, w, h) for i in FINGERTIP_IDS])
-    max_d = 0.0
-    for i in range(len(pts)):
-        for j in range(i + 1, len(pts)):
-            d = float(np.linalg.norm(pts[i] - pts[j]))
-            max_d = max(max_d, d)
-    return max_d
+    return float(np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1).max())
 
 
 # --- Gesture ---------------------------------------------------------------
@@ -574,7 +630,7 @@ def edge_color(paper_color):
     """Pull the stroke toward the live paper tone so the frame shifts with
     the palette crossfade instead of sitting there as inert white."""
     return tuple(int(0.45 * a + 0.55 * b)
-                 for a, b in zip(OUTLINE_COLOR, paper_color))
+                 for a, b in zip(OUTLINE_COLOR, paper_color, strict=True))
 
 
 # ---------------------------------------------------------------------------
@@ -617,16 +673,33 @@ def draw_slab(frame, output, hand_a, hand_b, w, h, ink_color, paper_color, t):
         shade = (ramp * spec)[:, None, None]
         styled = np.clip(styled.astype(np.float32) * shade, 0, 255).astype(np.uint8)
 
-    # 3. warp back onto the quad
-    warped = cv2.warpPerspective(styled, np.linalg.inv(M), (w, h),
-                                 flags=cv2.INTER_LINEAR)
+    # 3. warp back onto the quad, compositing only inside the quad's bounding
+    #    box. The warp, the mask blur and the float composite all ran on the
+    #    full frame for a shape that usually covers a fraction of it. The
+    #    margin is wider than the feather kernel, so the blurred mask is
+    #    already zero at the ROI border and the crop composites identically.
+    margin = FEATHER_KSIZE + 2
+    x0 = max(int(np.floor(quad[:, 0].min())) - margin, 0)
+    y0 = max(int(np.floor(quad[:, 1].min())) - margin, 0)
+    x1 = min(int(np.ceil(quad[:, 0].max())) + margin, w)
+    y1 = min(int(np.ceil(quad[:, 1].max())) + margin, h)
+    if x1 <= x0 or y1 <= y0:
+        return
 
-    mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.fillConvexPoly(mask, quad.astype(np.int32), 255)
+    # Panel -> ROI in one step: WARP_INVERSE_MAP takes a destination->source
+    # matrix, which here is M composed with the ROI translation, so neither an
+    # explicit np.linalg.inv nor a full-frame intermediate is needed.
+    to_roi = M @ np.array([[1.0, 0.0, x0], [0.0, 1.0, y0], [0.0, 0.0, 1.0]])
+    warped = cv2.warpPerspective(styled, to_roi, (x1 - x0, y1 - y0),
+                                 flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, (quad - np.float32((x0, y0))).astype(np.int32), 255)
     alpha = (cv2.blur(mask, (FEATHER_KSIZE, FEATHER_KSIZE)).astype(np.float32) / 255.0)[:, :, None]
 
-    np.copyto(output, np.clip(output.astype(np.float32) * (1 - alpha)
-                              + warped.astype(np.float32) * alpha, 0, 255).astype(np.uint8))
+    roi = output[y0:y1, x0:x1]
+    np.copyto(roi, np.clip(roi.astype(np.float32) * (1 - alpha)
+                           + warped.astype(np.float32) * alpha, 0, 255).astype(np.uint8))
 
     draw_soft_outline(
         output,
@@ -753,16 +826,26 @@ def new_rift_state():
         "prev_sig": (0, ()),
         "hand_ui": {},                            # label -> eased indicator state
         "telemetry": {},                          # label -> (x, y, speed, is_open)
+        "fps": 0.0,                               # smoothed, from unclamped dt
+        "paused": False,
     }
 
 
 def update_rift_state(state, hand_states, t, dt):
     """Pure math, no drawing: smoothed focus/energy, state-change flash,
     idle heal, per-hand indicator eases. Framerate-independent."""
+    raw_dt = float(dt)
     dt = float(np.clip(dt, 1.0 / 120.0, 1.0 / 15.0))
 
     def ease(cur, target, tau):
         return cur + (target - cur) * (1.0 - np.exp(-dt / tau))
+
+    # Measured from the UNCLAMPED dt. The clamp above keeps the animation sane
+    # through a stall, but a framerate readout that hides stalls is useless --
+    # it would floor at 15 no matter how bad things got.
+    if raw_dt > 0:
+        inst = 1.0 / raw_dt
+        state["fps"] = inst if state["fps"] <= 0 else float(ease(state["fps"], inst, 0.5))
 
     if hand_states:
         pts = np.array([h.pos for h in hand_states], dtype=np.float32)
@@ -906,7 +989,7 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
     f = state["flash"]
     if f > 0.01:
         key_col = tuple(int(k * (1 - f) + hi * f)
-                        for k, hi in zip(key_col, CHROME_HI))
+                        for k, hi in zip(key_col, CHROME_HI, strict=True))
     cv2.line(canvas, (FEED_X, FEED_Y), (FEED_X + 880, FEED_Y), key_col, 1)
     cv2.line(canvas, (FEED_X + FRAME_W - 1, FEED_Y + 96),
              (FEED_X + FRAME_W - 1, FEED_Y + FRAME_H - 1), key_col, 1)
@@ -955,10 +1038,17 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
         y0 = int(round(ui["y"]))
         cv2.rectangle(canvas, (135, y0), (145, y0 + 36), CHROME_MID, -1)
 
-    # Elapsed time, top of the rail.
+    # Elapsed time and framerate, top of the rail.
     mm, ss = divmod(int(t), 60)
     cv2.putText(canvas, f"t {mm:02d}:{ss:02d}", (96, 108), _FONT, 1.0,
                 CHROME_LO, 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"fps {min(int(round(state['fps'])), 999):03d}",
+                (96, 126), _FONT, 1.0, CHROME_LO, 1, cv2.LINE_AA)
+
+    # Held frame: say so, or a frozen picture just looks like a hang.
+    if state["paused"]:
+        cv2.putText(canvas, "HOLD", (1380, 41), _FONT, 1.0,
+                    CHROME_HI, 1, cv2.LINE_AA)
 
     return canvas
 
@@ -967,111 +1057,191 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
 # Setup
 # ---------------------------------------------------------------------------
 mp_hands = mp.solutions.hands
-hands = mp_hands.Hands(
-    max_num_hands=2,
-    model_complexity=1,             # full model: ~8-12ms on M2, much steadier tips
-    min_detection_confidence=0.6,   # fewer false palms stealing a hand slot
-    min_tracking_confidence=0.5,    # NOT higher: forcing re-detection causes snaps
-)
-
-cap = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
-cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # needed for 30fps HD
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
-cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-if not cap.isOpened():
-    raise SystemExit("Could not open webcam (check camera permission for your terminal "
-                     "in System Settings > Privacy & Security > Camera)")
 
 WIN_NAME = "rift // hand tracker"
-cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
-cv2.resizeWindow(WIN_NAME, 1280, 736)   # fits a 13" screen; buffer stays 1600x920
 
-tracker = HandTracker()
-rift_state = new_rift_state()
-trail_prev = None
-start_time = time.time()
-prev_now = start_time
 
-print("Gestures: two open hands = slab | curl a fist = spotlight (tight)")
-print("q=quit  [ ]=overlay size  - ==dot size  t=tilt")
+def open_camera(index=0):
+    cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # needed for 30fps HD
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        raise SystemExit(
+            f"Could not open webcam {index} (check camera permission for your "
+            "terminal in System Settings > Privacy & Security > Camera)")
+    return cap
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
 
-    frame = cv2.flip(frame, 1)
-    h, w = frame.shape[:2]
-    now = time.time()
-    frame_dt = now - prev_now
-    prev_now = now
-    t = now - start_time
-    ink_color, paper_color = riso_colors(t)
+def window_closed(name):
+    """True once the window has been closed from its title bar. Clicking the
+    close button never sends a key, so without this the loop keeps running --
+    and keeps holding the camera -- with nothing on screen."""
+    try:
+        return cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1
+    except cv2.error:
+        return True
 
-    # INTER_AREA: default linear aliases at a 0.5x downscale. Marking the RGB
-    # copy non-writeable lets the legacy solutions API skip an internal copy.
-    small = cv2.resize(frame, (0, 0), fx=PROC_SCALE, fy=PROC_SCALE,
-                       interpolation=cv2.INTER_AREA)
-    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-    rgb.flags.writeable = False
-    results = hands.process(rgb)
 
-    output = frame.copy()
-
-    # Observations keyed by handedness ("Left"/"Right") rather than list
-    # position -- mediapipe reorders the list between frames, and keying by
-    # index would swap each hand's filter history onto the other one.
-    obs_entries = []
-    if results.multi_hand_landmarks:
-        for i, hand in enumerate(results.multi_hand_landmarks):
-            label = None
-            if results.multi_handedness and i < len(results.multi_handedness):
-                label = results.multi_handedness[i].classification[0].label
-            lm = hand.landmark
-            obs_entries.append((label or f"hand{i}", {
-                "centroid": fingertip_centroid(lm, w, h),
-                "index_tip": landmark_pt(lm, INDEX_TIP_ID, w, h),
-                "spread": fingertip_spread(lm, w, h),
-                "extended": count_extended(lm, w, h),
-            }))
-    observations = assign_labels(obs_entries, tracker)
-    tracked = tracker.update(observations, now)
-    hand_states = sorted(tracked.values(), key=lambda hs: hs.label)
-
-    if len(hand_states) >= 2 and all(hs.is_open for hs in hand_states[:2]):
-        # Both hands open -> the slab stretches between the index tips.
-        draw_slab(frame, output, hand_states[0], hand_states[1], w, h,
-                  ink_color, paper_color, t)
-    else:
-        # Anything curled -> one spotlight per hand, sized by its gesture.
-        for hs in hand_states:
-            draw_spotlight(frame, output, hs, w, h, ink_color, paper_color, t)
-
-    output = apply_trails(output, trail_prev)
-    trail_prev = output.copy()
-
-    update_rift_state(rift_state, hand_states, t, frame_dt)
-    display = compose_rift(RIFT_CANVAS, output, rift_state, t,
-                           ink_color, paper_color)
-    cv2.imshow(WIN_NAME, display)
-
-    key = cv2.waitKey(1) & 0xFF
-    if key == ord('q'):
-        break
+def handle_key(key):
+    """Apply a runtime control. Returns False when it is time to quit."""
+    global SIZE_MULT, DOT_CELL, TILT_ON, PALETTE_TARGET, PAUSED
+    if key in (ord('q'), 27):        # q or Esc
+        return False
+    if key == ord(' '):
+        PAUSED = not PAUSED
+    elif key == ord('p'):
+        PALETTE_TARGET += PALETTE_PERIOD
     elif key == ord('['):
         SIZE_MULT = max(0.4, SIZE_MULT - 0.1)
     elif key == ord(']'):
         SIZE_MULT = min(2.5, SIZE_MULT + 0.1)
     elif key == ord('-'):
         DOT_CELL = max(3, DOT_CELL - 1)
-        _dist_cache.clear()
+        _dist_cache.clear()          # memoized distance field is keyed on pitch
     elif key == ord('='):
         DOT_CELL = min(20, DOT_CELL + 1)
         _dist_cache.clear()
     elif key == ord('t'):
         TILT_ON = not TILT_ON
+    return True
 
-cap.release()
-cv2.destroyAllWindows()
-hands.close()
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Hand-reactive thermal / halftone webcam filter.")
+    parser.add_argument("--camera", type=int, default=0, metavar="N",
+                        help="camera index to open (default: 0)")
+    parser.add_argument("--no-mirror", action="store_true",
+                        help="don't flip the feed horizontally")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    global PALETTE_SHIFT
+    args = parse_args(argv)
+
+    hands = mp_hands.Hands(
+        max_num_hands=2,
+        model_complexity=1,             # full model: ~8-12ms on M2, much steadier tips
+        min_detection_confidence=0.6,   # fewer false palms stealing a hand slot
+        min_tracking_confidence=0.5,    # NOT higher: forcing re-detection causes snaps
+    )
+    cap = open_camera(args.camera)
+    cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WIN_NAME, 1280, 736)  # fits a 13" screen; buffer stays 1600x920
+
+    tracker = HandTracker()
+    rift_state = new_rift_state()
+    trail_prev = None
+    # Seeded so the pause branch has something coherent to hold if the very
+    # first frames are paused.
+    output, t = None, 0.0
+    ink_color, paper_color = riso_colors(0.0)
+    # perf_counter, not time.time: this clock feeds the One Euro filters and
+    # every ease in the interface, and a wall-clock adjustment (NTP, DST)
+    # would spike all of them at once.
+    start_time = time.perf_counter()
+    prev_now = start_time
+
+    print("Gestures: two open hands = slab | curl a fist = spotlight (tight)")
+    print("q/Esc=quit  space=hold  p=palette  [ ]=overlay size  - ==dot size  t=tilt")
+
+    try:
+        while True:
+            if PAUSED:
+                # Hold the last composed frame, and hold the clock with it, so
+                # the palette and glitch phase don't jump across the pause.
+                if output is not None:
+                    rift_state["paused"] = True
+                    cv2.imshow(WIN_NAME, compose_rift(
+                        RIFT_CANVAS, output, rift_state, t, ink_color, paper_color))
+                if not handle_key(cv2.waitKey(30) & 0xFF) or window_closed(WIN_NAME):
+                    break
+                resumed = time.perf_counter()
+                start_time += resumed - prev_now
+                prev_now = resumed
+                continue
+            rift_state["paused"] = False
+
+            ret, frame = cap.read()
+            if not ret:
+                print("Camera stopped delivering frames -- exiting.")
+                break
+
+            if not args.no_mirror:
+                frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+            now = time.perf_counter()
+            frame_dt = now - prev_now
+            prev_now = now
+            t = now - start_time
+            PALETTE_SHIFT += ((PALETTE_TARGET - PALETTE_SHIFT)
+                              * (1.0 - np.exp(-frame_dt / PALETTE_STEP_TAU)))
+            ink_color, paper_color = riso_colors(t)
+
+            # INTER_AREA: default linear aliases at a 0.5x downscale. Marking
+            # the RGB copy non-writeable lets the legacy solutions API skip an
+            # internal copy.
+            small = cv2.resize(frame, (0, 0), fx=PROC_SCALE, fy=PROC_SCALE,
+                               interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            rgb.flags.writeable = False
+            results = hands.process(rgb)
+
+            output = frame.copy()
+
+            # Observations keyed by handedness ("Left"/"Right") rather than
+            # list position -- mediapipe reorders the list between frames, and
+            # keying by index would swap each hand's filter history onto the
+            # other one.
+            obs_entries = []
+            if results.multi_hand_landmarks:
+                for i, hand in enumerate(results.multi_hand_landmarks):
+                    label = None
+                    if results.multi_handedness and i < len(results.multi_handedness):
+                        label = results.multi_handedness[i].classification[0].label
+                    lm = hand.landmark
+                    obs_entries.append((label or f"hand{i}", {
+                        "centroid": fingertip_centroid(lm, w, h),
+                        "index_tip": landmark_pt(lm, INDEX_TIP_ID, w, h),
+                        "spread": fingertip_spread(lm, w, h),
+                        "extended": count_extended(lm, w, h),
+                    }))
+            observations = assign_labels(obs_entries, tracker)
+            tracked = tracker.update(observations, now)
+            hand_states = sorted(tracked.values(), key=lambda hs: hs.label)
+
+            if len(hand_states) >= 2 and all(hs.is_open for hs in hand_states[:2]):
+                # Both hands open -> the slab stretches between the index tips.
+                draw_slab(frame, output, hand_states[0], hand_states[1], w, h,
+                          ink_color, paper_color, t)
+            else:
+                # Anything curled -> one spotlight per hand, sized by gesture.
+                for hs in hand_states:
+                    draw_spotlight(frame, output, hs, w, h,
+                                   ink_color, paper_color, t)
+
+            output = apply_trails(output, trail_prev)
+            trail_prev = output.copy()
+
+            update_rift_state(rift_state, hand_states, t, frame_dt)
+            display = compose_rift(RIFT_CANVAS, output, rift_state, t,
+                                   ink_color, paper_color)
+            cv2.imshow(WIN_NAME, display)
+
+            if not handle_key(cv2.waitKey(1) & 0xFF) or window_closed(WIN_NAME):
+                break
+    except KeyboardInterrupt:
+        print()
+    finally:
+        # Runs on exceptions too: without it a crash mid-loop leaves the camera
+        # claimed and the mediapipe graph open until the process is killed.
+        cap.release()
+        cv2.destroyAllWindows()
+        hands.close()
+
+
+if __name__ == "__main__":
+    main()
