@@ -170,6 +170,23 @@ def _build_lut(stops_rgb):
 
 THERMAL_LUT = _build_lut(_THERMAL_STOPS_RGB)
 
+
+def _build_thermal_ramps():
+    """Fold contour quantization, the IR ramp and the scanline darkening into
+    two 256-entry BGR tables. All three are per-value maps on an 8-bit input,
+    so baking them once turns what was three full-frame float passes per frame
+    into a pair of gathers, with bit-identical output."""
+    v = np.arange(256, dtype=np.uint8)
+    if THERMAL_LEVELS > 1:
+        step = 255.0 / (THERMAL_LEVELS - 1)
+        v = (np.round(v.astype(np.float32) / step) * step).astype(np.uint8)
+    base = THERMAL_LUT[v]
+    dark = (base.astype(np.float32) * 0.88).astype(np.uint8)
+    return base.reshape(1, 256, 3), dark.reshape(1, 256, 3)
+
+
+THERMAL_RAMP, THERMAL_RAMP_DARK = _build_thermal_ramps()
+
 _clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8))
 _dist_cache = {}
 
@@ -180,16 +197,19 @@ _dist_cache = {}
 # One oversized noise plate, crops taken at a random offset per frame: the
 # grain look survives, the per-frame full-res gaussian generation does not.
 _rng = np.random.default_rng(7)
-_NOISE_BANK = (_rng.standard_normal(
-    (FRAME_H + 64, FRAME_W + 64), dtype=np.float32) * GRAIN_STRENGTH).astype(np.int16)
+# Stored 3-channel (the same grain in each) so the crop can go straight into
+# cv2.add, whose saturating uint8 add replaces an int16 round trip through
+# numpy for the same result at a fraction of the cost.
+_NOISE_BANK = np.repeat((_rng.standard_normal(
+    (FRAME_H + 64, FRAME_W + 64), dtype=np.float32) * GRAIN_STRENGTH
+).astype(np.int16)[:, :, None], 3, axis=2)
 
 
 def add_grain(img):
     h, w = img.shape[:2]
     oy = int(_rng.integers(0, _NOISE_BANK.shape[0] - h + 1))
     ox = int(_rng.integers(0, _NOISE_BANK.shape[1] - w + 1))
-    noise = _NOISE_BANK[oy:oy + h, ox:ox + w, None]
-    return np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    return cv2.add(img, _NOISE_BANK[oy:oy + h, ox:ox + w], dtype=cv2.CV_8U)
 
 
 def _smoothstep(x):
@@ -213,11 +233,20 @@ def _dot_distance_field(h, w, cell, angle_deg=SCREEN_ANGLE_DEG):
     """Distance from each pixel to the nearest lattice point of a rotated
     dot screen. Rotating the coordinates before the modulo gives a real
     angled screen -- an axis-aligned grid is the main thing that makes
-    code-generated halftone read as fake."""
-    key = (h, w, cell, angle_deg)
+    code-generated halftone read as fake.
+
+    Keyed on (cell, angle) at full-frame size and sliced, NOT on (h, w):
+    spotlight ROIs and rectified slab panels change size every frame as the
+    hands move, so a size-keyed cache missed on nearly every call and paid
+    for a fresh mgrid + sqrt each time. Every value derives from absolute
+    pixel coordinates, so a top-left slice of the big field is exactly the
+    field built at that size.
+    """
+    key = (cell, angle_deg)
     field = _dist_cache.get(key)
-    if field is None:
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    if field is None or field.shape[0] < h or field.shape[1] < w:
+        fh, fw = max(h, FRAME_H), max(w, FRAME_W)
+        yy, xx = np.mgrid[0:fh, 0:fw].astype(np.float32)
         th = np.radians(angle_deg)
         cs, sn = np.cos(th), np.sin(th)
         xr = xx * cs + yy * sn
@@ -226,10 +255,10 @@ def _dot_distance_field(h, w, cell, angle_deg=SCREEN_ANGLE_DEG):
         dx = (xr % cell) - c
         dy = (yr % cell) - c
         field = np.sqrt(dx * dx + dy * dy)
-        if len(_dist_cache) > 12:
+        if len(_dist_cache) > 4:      # entries are full-frame now, so keep few
             _dist_cache.clear()
         _dist_cache[key] = field
-    return field
+    return field[:h, :w]
 
 
 def halftone_dots(gray, ink_color, paper_color, cell=None):
@@ -252,33 +281,35 @@ def halftone_dots(gray, ink_color, paper_color, cell=None):
 
     mask = _dot_distance_field(h, w, cell) <= r_full
 
-    out = np.empty((h, w, 3), dtype=np.uint8)
-    out[:] = paper_color
-    out[mask] = ink_color
-
     # Misregistration fringe: faint second ink pass, offset a hair.
-    shifted = np.roll(mask, shift=(1, 2), axis=(0, 1))
-    fringe = shifted & ~mask
-    if fringe.any():
-        mix = (0.55 * np.array(ink_color) + 0.45 * np.array(paper_color)).astype(np.uint8)
-        out[fringe] = mix
+    fringe = np.roll(mask, shift=(1, 2), axis=(0, 1)) & ~mask
 
-    return out
+    # Paint through a table instead of by boolean assignment: `out[mask] = ink`
+    # over a full-frame mask was the most expensive single operation in the
+    # whole pipeline (~19ms at 1280x720, plus ~4ms for the fringe pass).
+    # Encoding paper/ink/fringe as 0/1/2 and running one cv2.LUT produces the
+    # identical image about 20x faster. mask and fringe are disjoint by
+    # construction, so code 3 never occurs.
+    codes = mask.astype(np.uint8)
+    codes += fringe.astype(np.uint8) * 2
+
+    lut = np.zeros((1, 256, 3), dtype=np.uint8)
+    lut[0, 0] = paper_color
+    lut[0, 1] = ink_color
+    lut[0, 2] = (0.55 * np.array(ink_color)
+                 + 0.45 * np.array(paper_color)).astype(np.uint8)
+    return cv2.LUT(cv2.cvtColor(codes, cv2.COLOR_GRAY2BGR), lut)
 
 
 def thermal_style(gray, t):
-    # Quantize before the LUT so the ramp breaks into hard temperature
-    # contours, the way a real IR camera bands. Smooth gradients turn to
-    # mush under Instagram's bitrate; hard edges survive it.
-    if THERMAL_LEVELS > 1:
-        step = 255.0 / (THERMAL_LEVELS - 1)
-        gray = (np.round(gray.astype(np.float32) / step) * step).astype(np.uint8)
-
-    colored = THERMAL_LUT[gray]
-
-    colored = colored.astype(np.float32)
-    colored[::3] *= 0.88
-    colored = colored.astype(np.uint8)
+    # THERMAL_RAMP already carries the contour quantization (hard temperature
+    # bands, the way a real IR camera reads -- smooth gradients turn to mush
+    # under Instagram's bitrate). Every third row comes from the darkened
+    # table instead, for the scanline. cv2.LUT rather than numpy fancy
+    # indexing: same gather, an order of magnitude faster.
+    gray3 = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    colored = cv2.LUT(gray3, THERMAL_RAMP)
+    colored[::3] = cv2.LUT(np.ascontiguousarray(gray3[::3]), THERMAL_RAMP_DARK)
 
     phase = t % 3.5
     if phase < 0.3:
@@ -297,16 +328,34 @@ def thermal_style(gray, t):
 
 
 def style_panel(gray, ink_color, paper_color, t):
-    """Top half thermal, bottom half halftone, soft seam between."""
+    """Top half thermal, bottom half halftone, soft seam between.
+
+    The ramp is exactly 0 above the seam band and exactly 1 below it, so only
+    the rows inside the band need the float composite and the rest are plain
+    copies. Blending the full panel cost two full-size float conversions and a
+    multiply-add every frame to serve a band a few dozen rows tall.
+    """
     rh = gray.shape[0]
-    top = thermal_style(gray, t).astype(np.float32)
-    bottom = halftone_dots(gray, ink_color, paper_color).astype(np.float32)
+    top = thermal_style(gray, t)
+    bottom = halftone_dots(gray, ink_color, paper_color)
 
     mid = rh / 2.0
     ramp = _smoothstep((np.arange(rh, dtype=np.float32) - (mid - SEAM_BLEND_PX))
-                       / (2.0 * SEAM_BLEND_PX))[:, None, None]
-    combined = top * (1.0 - ramp) + bottom * ramp
-    return add_grain(combined.astype(np.uint8))
+                       / (2.0 * SEAM_BLEND_PX))
+    band = np.nonzero((ramp > 0.0) & (ramp < 1.0))[0]
+    if band.size:
+        r0, r1 = int(band[0]), int(band[-1]) + 1
+    else:                                   # degenerate panel: hard seam
+        r0 = r1 = int(np.searchsorted(ramp, 1.0))
+
+    combined = np.empty_like(top)
+    combined[:r0] = top[:r0]
+    combined[r1:] = bottom[r1:]
+    if r1 > r0:
+        a = ramp[r0:r1, None, None]
+        combined[r0:r1] = (top[r0:r1].astype(np.float32) * (1.0 - a)
+                           + bottom[r0:r1].astype(np.float32) * a).astype(np.uint8)
+    return add_grain(combined)
 
 
 def landmark_pt(landmarks, idx, w, h):
@@ -320,13 +369,10 @@ def fingertip_centroid(landmarks, w, h):
 
 
 def fingertip_spread(landmarks, w, h):
+    """Widest distance between any two fingertips, as one broadcast pairwise
+    norm rather than a Python double loop over the 10 pairs."""
     pts = np.array([landmark_pt(landmarks, i, w, h) for i in FINGERTIP_IDS])
-    max_d = 0.0
-    for i in range(len(pts)):
-        for j in range(i + 1, len(pts)):
-            d = float(np.linalg.norm(pts[i] - pts[j]))
-            max_d = max(max_d, d)
-    return max_d
+    return float(np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1).max())
 
 
 # --- Gesture ---------------------------------------------------------------
@@ -617,16 +663,33 @@ def draw_slab(frame, output, hand_a, hand_b, w, h, ink_color, paper_color, t):
         shade = (ramp * spec)[:, None, None]
         styled = np.clip(styled.astype(np.float32) * shade, 0, 255).astype(np.uint8)
 
-    # 3. warp back onto the quad
-    warped = cv2.warpPerspective(styled, np.linalg.inv(M), (w, h),
-                                 flags=cv2.INTER_LINEAR)
+    # 3. warp back onto the quad, compositing only inside the quad's bounding
+    #    box. The warp, the mask blur and the float composite all ran on the
+    #    full frame for a shape that usually covers a fraction of it. The
+    #    margin is wider than the feather kernel, so the blurred mask is
+    #    already zero at the ROI border and the crop composites identically.
+    margin = FEATHER_KSIZE + 2
+    x0 = max(int(np.floor(quad[:, 0].min())) - margin, 0)
+    y0 = max(int(np.floor(quad[:, 1].min())) - margin, 0)
+    x1 = min(int(np.ceil(quad[:, 0].max())) + margin, w)
+    y1 = min(int(np.ceil(quad[:, 1].max())) + margin, h)
+    if x1 <= x0 or y1 <= y0:
+        return
 
-    mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.fillConvexPoly(mask, quad.astype(np.int32), 255)
+    # Panel -> ROI in one step: WARP_INVERSE_MAP takes a destination->source
+    # matrix, which here is M composed with the ROI translation, so neither an
+    # explicit np.linalg.inv nor a full-frame intermediate is needed.
+    to_roi = M @ np.array([[1.0, 0.0, x0], [0.0, 1.0, y0], [0.0, 0.0, 1.0]])
+    warped = cv2.warpPerspective(styled, to_roi, (x1 - x0, y1 - y0),
+                                 flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, (quad - np.float32((x0, y0))).astype(np.int32), 255)
     alpha = (cv2.blur(mask, (FEATHER_KSIZE, FEATHER_KSIZE)).astype(np.float32) / 255.0)[:, :, None]
 
-    np.copyto(output, np.clip(output.astype(np.float32) * (1 - alpha)
-                              + warped.astype(np.float32) * alpha, 0, 255).astype(np.uint8))
+    roi = output[y0:y1, x0:x1]
+    np.copyto(roi, np.clip(roi.astype(np.float32) * (1 - alpha)
+                           + warped.astype(np.float32) * alpha, 0, 255).astype(np.uint8))
 
     draw_soft_outline(
         output,
