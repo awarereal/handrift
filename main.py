@@ -224,8 +224,8 @@ def riso_colors(t):
     f = _smoothstep(pos - i)
     (ink_a, paper_a) = RISO_PALETTES[i]
     (ink_b, paper_b) = RISO_PALETTES[(i + 1) % n]
-    ink = tuple(int(a * (1 - f) + b * f) for a, b in zip(ink_a, ink_b))
-    paper = tuple(int(a * (1 - f) + b * f) for a, b in zip(paper_a, paper_b))
+    ink = tuple(int(a * (1 - f) + b * f) for a, b in zip(ink_a, ink_b, strict=True))
+    paper = tuple(int(a * (1 - f) + b * f) for a, b in zip(paper_a, paper_b, strict=True))
     return ink, paper
 
 
@@ -620,7 +620,7 @@ def edge_color(paper_color):
     """Pull the stroke toward the live paper tone so the frame shifts with
     the palette crossfade instead of sitting there as inert white."""
     return tuple(int(0.45 * a + 0.55 * b)
-                 for a, b in zip(OUTLINE_COLOR, paper_color))
+                 for a, b in zip(OUTLINE_COLOR, paper_color, strict=True))
 
 
 # ---------------------------------------------------------------------------
@@ -969,7 +969,7 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
     f = state["flash"]
     if f > 0.01:
         key_col = tuple(int(k * (1 - f) + hi * f)
-                        for k, hi in zip(key_col, CHROME_HI))
+                        for k, hi in zip(key_col, CHROME_HI, strict=True))
     cv2.line(canvas, (FEED_X, FEED_Y), (FEED_X + 880, FEED_Y), key_col, 1)
     cv2.line(canvas, (FEED_X + FRAME_W - 1, FEED_Y + 96),
              (FEED_X + FRAME_W - 1, FEED_Y + FRAME_H - 1), key_col, 1)

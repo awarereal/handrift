@@ -1,0 +1,10 @@
+# Deliberately light: this is a single-file sketch, not a package. The point
+# is catching dead names and real mistakes, not enforcing a house style.
+line-length = 104          # the widest line already in main.py
+
+[lint]
+select = ["E", "F", "W", "I", "B"]
+
+[lint.per-file-ignores]
+# The tests put the repo root on sys.path before importing main.
+"tests/conftest.py" = ["E402"]
