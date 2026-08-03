@@ -14,9 +14,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import main as _main  # noqa: E402
+from arface import face as _face  # noqa: E402
 
-_MUTABLE_GLOBALS = ("SIZE_MULT", "DOT_CELL", "TILT_ON", "PAUSED",
-                    "PALETTE_SHIFT", "PALETTE_TARGET")
+_MUTABLE_GLOBALS = ("SIZE_MULT", "DOT_CELL", "TEXTURE_ON", "PAUSED",
+                    "PALETTE_SHIFT", "PALETTE_TARGET", "MASK_NAME",
+                    "SCALE_RESET")
 
 
 @pytest.fixture
@@ -106,27 +108,115 @@ class FakeHands:
 
 
 def two_open_hands(i):
-    """Both hands open and drifting -> exercises the slab path."""
+    """Both hands open and drifting."""
     dx = 0.05 * np.sin(i * 0.4)
     return [("Left", fake_landmarks(0.30 + dx, 0.45)),
             ("Right", fake_landmarks(0.70 - dx, 0.40))]
 
 
 def one_fist(i):
-    """A single curled hand -> exercises the tight spotlight path."""
+    """A single curled hand."""
     return [("Left", fake_landmarks(0.45 + 0.04 * np.sin(i * 0.5), 0.5,
                                     spread=0.4, extended=False))]
+
+
+# A fan this narrow puts the thumb and index tips within PINCH_ON of each
+# other once palm-normalised; see test_pinch for the arithmetic.
+PINCH_SPREAD = 0.12
+
+
+def two_pinching_hands(i):
+    """Both hands pinched and drawing apart -> the scale gesture, growing."""
+    dx = 0.02 * i
+    return [("Left", fake_landmarks(0.36 - dx, 0.55, spread=PINCH_SPREAD)),
+            ("Right", fake_landmarks(0.64 + dx, 0.55, spread=PINCH_SPREAD))]
 
 
 def no_hands(i):
     return []
 
 
+# --- fake mediapipe face mesh ----------------------------------------------
+# Landmarks are placed by pushing the canonical anchors through a known
+# similarity transform, so a test can assert that the tracker recovers exactly
+# the transform that generated the frame.
+_FACE_N = 468
+
+
+def fake_face_landmarks(cx=0.5, cy=0.40, scale=0.055, roll=0.0, jitter=0.0,
+                        seed=0, w=None, h=None):
+    """`scale` is half the inter-pupillary distance as a fraction of frame
+    width; 0.055 puts a normally-framed head in a 1280x720 frame."""
+    w = w or _main.FRAME_W
+    h = h or _main.FRAME_H
+    sx = scale * w
+    cs, sn = np.cos(roll), np.sin(roll)
+    rot = np.array([[cs, -sn], [sn, cs]], dtype=np.float64) * sx
+    center = np.array([cx * w, cy * h], dtype=np.float64)
+
+    rng = np.random.default_rng(seed)
+    # Landmarks the tracker never reads still have to be somewhere sensible;
+    # parking them on the face centre keeps any accidental dependence on them
+    # from looking like a working one.
+    pts = np.tile(center, (_FACE_N, 1))
+    for idx, name in _face.FIT_POINTS:
+        pts[idx] = center + rot @ np.array(_face.CANON[name], dtype=np.float64)
+    if jitter:
+        for idx, _ in _face.FIT_POINTS:
+            pts[idx] += rng.normal(0.0, jitter, 2)
+    return [_Landmark(x / w, y / h) for x, y in pts]
+
+
+class _FaceLandmarks:
+    def __init__(self, landmark):
+        self.landmark = landmark
+
+
+class FakeFaceMesh:
+    """Stands in for mp.solutions.face_mesh.FaceMesh. `script` takes the frame
+    index and returns a landmark list, or None for 'no face this frame'."""
+
+    def __init__(self, script=None):
+        self.script = script or (lambda i: None)
+        self.i = 0
+        self.closed = False
+
+    def process(self, rgb):
+        lms = self.script(self.i)
+        self.i += 1
+        res = type("Result", (), {})()
+        res.multi_face_landmarks = [_FaceLandmarks(lms)] if lms else None
+        return res
+
+    def close(self):
+        self.closed = True
+
+
+def face_still(i):
+    return fake_face_landmarks()
+
+
+def face_moving(i):
+    """A head drifting and rolling -- exercises the pose filter under motion."""
+    return fake_face_landmarks(cx=0.5 + 0.05 * np.sin(i * 0.3),
+                               cy=0.40 + 0.03 * np.cos(i * 0.2),
+                               roll=0.12 * np.sin(i * 0.25))
+
+
+def face_dropout(i):
+    """Present, then gone from frame 3 on -- the grace / fade path."""
+    return fake_face_landmarks() if i < 3 else None
+
+
+def no_face(i):
+    return None
+
+
 MAX_ITERATIONS = 500
 
 
-def run_headless(monkeypatch, frames=4, keys=(), script=None, argv=(),
-                 window_visible=True, fail_on_frame=None):
+def run_headless(monkeypatch, frames=4, keys=(), script=None, face_script=None,
+                 argv=(), window_visible=True, fail_on_frame=None):
     """Run main.main() with capture, display and mediapipe stubbed out.
 
     Returns a state dict describing what the loop did.
@@ -134,7 +224,7 @@ def run_headless(monkeypatch, frames=4, keys=(), script=None, argv=(),
     import cv2
 
     state = {"frames": 0, "shown": [], "released": False, "windows_destroyed": False,
-             "hands": None, "waits": 0, "camera_args": None}
+             "hands": None, "face_mesh": None, "waits": 0, "camera_args": None}
     seq = list(keys)
 
     class FakeCapture:
@@ -172,6 +262,10 @@ def run_headless(monkeypatch, frames=4, keys=(), script=None, argv=(),
         state["hands"] = FakeHands(script or no_hands)
         return state["hands"]
 
+    def make_face_mesh(**kw):
+        state["face_mesh"] = FakeFaceMesh(face_script or no_face)
+        return state["face_mesh"]
+
     def destroy():
         state["windows_destroyed"] = True
 
@@ -184,6 +278,7 @@ def run_headless(monkeypatch, frames=4, keys=(), script=None, argv=(),
     monkeypatch.setattr(cv2, "getWindowProperty",
                         lambda *a, **kw: 1.0 if window_visible else 0.0)
     monkeypatch.setattr(_main.mp_hands, "Hands", make_hands)
+    monkeypatch.setattr(_main.mp_face_mesh, "FaceMesh", make_face_mesh)
 
     _main.main(list(argv))
     return state

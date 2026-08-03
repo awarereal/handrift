@@ -82,6 +82,41 @@ def test_parse_args_defaults(m):
     args = m.parse_args([])
     assert args.camera == 0
     assert args.no_mirror is False
+    assert args.mask == "cyberpunk"
+    assert args.hand_stride == 2
+
+
+def test_m_cycles_the_mask(monkeypatch, m):
+    from arface import masks
+
+    start = masks.names()[0]
+    run(monkeypatch, frames=6, keys=[ord("m")], argv=["--mask", start])
+    assert m.MASK_NAME == masks.next_name(start)
+
+
+def test_the_mask_flag_picks_the_starting_mask(monkeypatch, m):
+    other = m.masks.next_name(m.masks.names()[0])
+    run(monkeypatch, frames=3, argv=["--mask", other])
+    assert m.MASK_NAME == other
+
+
+def test_r_resets_the_gesture_scale(monkeypatch, m):
+    """The scale persists across pinches by design, so there has to be a way
+    back to unity that is not another gesture."""
+    from conftest import face_still, two_pinching_hands
+
+    grown = run(monkeypatch, frames=16, script=two_pinching_hands,
+                face_script=face_still)["shown"][-1]
+    reset = run(monkeypatch, frames=16, script=two_pinching_hands,
+                face_script=face_still,
+                keys=[255] * 12 + [ord("r")])["shown"][-1]
+    assert not np.array_equal(grown, reset)
+
+
+def test_r_is_consumed_rather_than_latched(m):
+    m.SCALE_RESET = False
+    m.handle_key(ord("r"))
+    assert m.SCALE_RESET is True
 
 
 def test_fps_is_measured_from_the_unclamped_dt(m):

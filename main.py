@@ -1,25 +1,27 @@
 """
-Hand-Reactive Thermal / Halftone Filter  -  rift interface edition
-------------------------------------------------------------------
-Live webcam with a two-band treatment driven by your hands, embedded in a
+Cyberpunk AR visor  -  rift interface edition
+---------------------------------------------
+Live webcam with a holographic mask locked to your face, embedded in a
 fractured, asymmetric "rift" interface: the feed sits off-center on a dark
 canvas, three edge slices are sheared out of it along visible seams, ghost
 echoes extend past the window, and the whole structure parallaxes subtly
 with your hand position and speed.
 
-    2 open hands  -> SLAB: a perspective-warped plane stretched between
-                     your index fingertips.
-    1 hand / fist -> SPOTLIGHT: soft circle on your fingertips, scaling
-                     with spread (tighter when curled).
-    0 hands       -> plain feed; the interface settles into an idle drift
-                     and the rifts partially heal.
+    face in view  -> VISOR: layered armour plates, thermal lenses, animated
+                     circuit traces, floating holo segments, scan sweeps,
+                     particles and bloom, locked to your head.
+    two pinches   -> pinch thumb and index on BOTH hands, then move your
+                     hands apart to grow the mask and together to shrink it.
+    face lost     -> the mask freezes, then fades; it does not blink out.
 
-Inside the treated window, top half is a thermal/IR ramp, bottom half is a
-real circular-dot halftone in riso ink/paper pairs, with a soft seam.
+The mask's lenses and plates are filled with the same treatment the rest of
+this project is built on: thermal/IR contour bands over the eyes, a real AM
+halftone screen over the jaw, in riso ink/paper pairs that cycle over time.
 
-Tracking: mediapipe hands (full model) on a half-res copy, then a per-hand
-One Euro filter for jitter-free position plus smoothed velocity/direction.
-The same kinematics drive the interface motion and telemetry readouts.
+Tracking: mediapipe FaceMesh and Hands on one half-res copy of the frame. The
+face pose is a least-squares affine over twelve rigid landmarks, One Euro
+filtered; hands go through a per-hand One Euro filter for jitter-free position
+plus smoothed velocity, which also drives the interface motion and telemetry.
 
 Nothing is ever written to disk; frames exist only in RAM.
 
@@ -27,15 +29,17 @@ Install:
     pip install -r requirements.txt   # mediapipe must stay < 0.10.30
 
 Run:
-    python main.py [--camera N] [--no-mirror]
+    python main.py [--camera N] [--no-mirror] [--mask NAME] [--hand-stride N]
 
 Controls:
     q, Esc  quit (closing the window works too)
     space   hold the current frame
     p       step to the next palette
-    [ / ]   shrink / grow the hand overlay
+    m       cycle to the next mask
+    [ / ]   shrink / grow the mask
+    r       reset the mask scale
     - / =   dot size down / up
-    t       toggle tilt (perspective on/off)
+    t       toggle the styled plate texture
 """
 
 import argparse
@@ -46,25 +50,24 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+from arface import face as arface_face
+from arface import masks
+from arface.anim import AnimationClock, ParticleField
+from arface.filters import OneEuro
+from arface.gesture import PinchSpan, PinchTracker, TwoHandPinchScale
+from arface.render import MaskCanvas, mix
+from arface.scaling import MAX_SCALE, MIN_SCALE, ScaleController
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 FRAME_W, FRAME_H = 1280, 720
-PROC_SCALE = 0.5                  # mediapipe input scale; the landmark model crops
-                                  # the hand ROI from this image, so 640x360 gives
-                                  # visibly better fingertip precision than 448x252
+PROC_SCALE = 0.5                  # mediapipe input scale; the landmark models
+                                  # crop their ROI from this image, so 640x360
+                                  # gives visibly better precision than 448x252
 
 GRAIN_STRENGTH = 5
-FEATHER_KSIZE = 25
 SEAM_BLEND_PX = 34
-ROI_PADDING = 50
-
-BAND_HALF_THICKNESS = 130         # slab half-height at the near edge
-BAND_EXTEND = 60
-SLAB_TILT = 0.42                  # 0 = flat rect, higher = more perspective
-
-SPOTLIGHT_BASE_RADIUS = 95
-SPOTLIGHT_SPREAD_GAIN = 0.9
 
 PALETTE_PERIOD = 9.0
 PALETTE_STEP_TAU = 0.35           # s, how fast a manual palette step catches up
@@ -72,19 +75,33 @@ PALETTE_SHIFT = 0.0               # eased offset into the palette cycle
 PALETTE_TARGET = 0.0              # where the p key has asked it to go
 PAUSED = False                    # holding the last composed frame
 
-# Kinematic tracking (One Euro filter) --------------------------------------
-# Tuning rule: jitter while holding still -> lower EURO_MIN_CUTOFF;
-#              lag on fast moves          -> raise EURO_BETA.
-EURO_MIN_CUTOFF = 1.5             # Hz, smoothing floor at rest
-EURO_BETA = 0.008                 # cutoff growth per px/s of speed
-EURO_D_CUTOFF = 1.0               # derivative smoothing cutoff
+# Kinematic tracking --------------------------------------------------------
 DIR_DEADBAND = 40.0               # px/s below which direction reads as none
 HAND_GRACE_FRAMES = 5             # frames a hand may vanish before state resets
-MAX_DT = 0.1                      # dt clamp so a stall can't spike the filters
 
-SIZE_MULT = 1.0
+SIZE_MULT = 1.0                   # manual multiplier on top of the pinch scale
 DOT_CELL = 9                      # halftone pitch; 7 moires badly after IG compression
-TILT_ON = True
+TEXTURE_ON = True                 # styled camera feed inside the mask's plates
+MASK_NAME = "cyberpunk"
+SCALE_RESET = False               # set by the r key, consumed by the loop
+
+# --- Mask ------------------------------------------------------------------
+MASK_ROI_PAD = 26                 # px of slack around the mask's extent, so the
+                                  # bloom halo is not clipped at the ROI border
+BLOOM_STRENGTH = 1.0
+ACCENT_TINT = 0.14                # how far the neons drift with the palette
+PLATE_TINT = 0.22
+
+# Neon accents, BGR. Deliberately saturated and slightly off-primary: pure
+# (255, 0, 255) magenta blooms into a flat pink smear, this does not.
+ACCENT_BASE = {
+    "cyan":    (255, 240, 80),
+    "magenta": (200, 40, 255),
+    "violet":  (255, 60, 150),
+    "ice":     (255, 250, 220),
+    "dark":    (26, 16, 12),      # armour base: near-black, blue side of it
+    "dim":     (70, 52, 40),
+}
 
 # --- Rift interface --------------------------------------------------------
 CANVAS_W, CANVAS_H = 1600, 920    # composition buffer; window is scaled to fit
@@ -124,22 +141,17 @@ FLASH_TAU = 0.1                   # s, state-change acknowledgment decay
 SCREEN_ANGLE_DEG = 22.5           # rotate the dot lattice; 0 looks computer-generated
 THERMAL_LEVELS = 11               # quantize the IR ramp into visible contour bands
 TRAIL_DECAY = 0.72                # 0 = no trails, higher = longer smear
-DEPTH_SHADE = 0.45                # how much the far edge of the slab darkens
 HUD_TEXT = "day 1 // mediapipe"
 
 FINGERTIP_IDS = [4, 8, 12, 16, 20]
-INDEX_TIP_ID = 8
 
 # Gesture detection ---------------------------------------------------------
 # Finger counts use a Schmitt trigger: you must reach OPEN_AT to be called
 # open, and fall to CLOSE_AT to be called closed. The dead zone between them
-# is what stops the design strobing when you hover at the threshold.
+# is what stops the readouts strobing when you hover at the threshold.
 OPEN_AT = 3                       # >= this many extended fingers -> open
 CLOSE_AT = 1                      # <= this many extended fingers -> closed
 GESTURE_HOLD_FRAMES = 3           # frames a new state must persist to commit
-
-FIST_BASE_RADIUS = 55             # tighter circle for a curled hand
-FIST_SPREAD_GAIN = 0.5
 
 OUTLINE_COLOR = (215, 228, 240)
 
@@ -239,6 +251,22 @@ def riso_colors(t):
     return ink, paper
 
 
+def accent_set(ink_color, paper_color):
+    """The mask's neon palette, pulled a little toward the live riso colours.
+
+    Enough that the mask crossfades with the rest of the piece instead of
+    sitting on top of it as a separate artwork, not so far that the cyan stops
+    being cyan. The armour base takes more of the ink, since a near-black
+    tints without losing its identity.
+    """
+    out = {k: mix(v, ink_color, ACCENT_TINT)
+           for k, v in ACCENT_BASE.items() if k not in ("dark", "dim", "ice")}
+    out["ice"] = mix(ACCENT_BASE["ice"], paper_color, ACCENT_TINT * 1.6)
+    out["dark"] = mix(ACCENT_BASE["dark"], ink_color, PLATE_TINT)
+    out["dim"] = mix(ACCENT_BASE["dim"], ink_color, PLATE_TINT)
+    return out
+
+
 def _dot_distance_field(h, w, cell, angle_deg=SCREEN_ANGLE_DEG):
     """Distance from each pixel to the nearest lattice point of a rotated
     dot screen. Rotating the coordinates before the modulo gives a real
@@ -246,8 +274,8 @@ def _dot_distance_field(h, w, cell, angle_deg=SCREEN_ANGLE_DEG):
     code-generated halftone read as fake.
 
     Keyed on (cell, angle) at full-frame size and sliced, NOT on (h, w):
-    spotlight ROIs and rectified slab panels change size every frame as the
-    hands move, so a size-keyed cache missed on nearly every call and paid
+    the mask ROI changes size every frame as the head moves and the scale
+    gesture runs, so a size-keyed cache missed on nearly every call and paid
     for a fresh mgrid + sqrt each time. Every value derives from absolute
     pixel coordinates, so a top-left slice of the big field is exactly the
     field built at that size.
@@ -340,6 +368,10 @@ def thermal_style(gray, t):
 def style_panel(gray, ink_color, paper_color, t):
     """Top half thermal, bottom half halftone, soft seam between.
 
+    Over a face-sized ROI this lands about where it should on its own: the
+    thermal contour bands run across the brow and eyes, the halftone screen
+    over the mouth and jaw, and the seam falls near the nose.
+
     The ramp is exactly 0 above the seam band and exactly 1 below it, so only
     the rows inside the band need the float composite and the rest are plain
     copies. Blending the full panel cost two full-size float conversions and a
@@ -376,13 +408,6 @@ def landmark_pt(landmarks, idx, w, h):
 def fingertip_centroid(landmarks, w, h):
     pts = np.array([landmark_pt(landmarks, i, w, h) for i in FINGERTIP_IDS])
     return pts.mean(axis=0)
-
-
-def fingertip_spread(landmarks, w, h):
-    """Widest distance between any two fingertips, as one broadcast pairwise
-    norm rather than a Python double loop over the 10 pairs."""
-    pts = np.array([landmark_pt(landmarks, i, w, h) for i in FINGERTIP_IDS])
-    return float(np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1).max())
 
 
 # --- Gesture ---------------------------------------------------------------
@@ -436,65 +461,25 @@ def update_gesture(entry, extended):
 
 
 # --- Kinematics ------------------------------------------------------------
-class OneEuro:
-    """Speed-adaptive smoothing (Casiez et al.) over an np.float32 point.
-
-    A fixed-alpha EMA has to choose between shivering at rest and lagging on
-    fast moves; here the cutoff rises with speed, so landmarks are heavily
-    filtered while you hold still and pass through nearly raw when you move.
-    The internally smoothed derivative doubles as the velocity estimate.
-    """
-
-    def __init__(self, min_cutoff=EURO_MIN_CUTOFF, beta=EURO_BETA,
-                 d_cutoff=EURO_D_CUTOFF):
-        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
-        self.x_hat = None
-        self.dx_hat = None
-        self.t = None
-
-    @staticmethod
-    def _alpha(cutoff, dt):
-        return 1.0 / (1.0 + 1.0 / (2.0 * np.pi * cutoff * dt))
-
-    def __call__(self, x, t):
-        x = np.asarray(x, dtype=np.float32)
-        if self.x_hat is None:
-            self.x_hat = x.copy()
-            self.dx_hat = np.zeros_like(x)
-            self.t = t
-            return self.x_hat
-        dt = float(np.clip(t - self.t, 1e-3, MAX_DT))
-        self.t = t
-        dx = (x - self.x_hat) / dt
-        ad = self._alpha(self.d_cutoff, dt)
-        self.dx_hat = self.dx_hat + ad * (dx - self.dx_hat)
-        cutoff = self.min_cutoff + self.beta * float(np.linalg.norm(self.dx_hat))
-        a = self._alpha(cutoff, dt)
-        self.x_hat = self.x_hat + a * (x - self.x_hat)
-        return self.x_hat
-
-
 def _new_gesture_entry():
     return {"open": True, "pending": None, "count": 0}
 
 
 @dataclass
 class HandState:
-    """Filtered per-hand kinematics, consumed by the effects and the rift UI."""
+    """Filtered per-hand kinematics. These drive the interface motion and the
+    telemetry; the pinch that scales the mask is tracked separately, in
+    arface.gesture, straight off the raw landmarks."""
     label: str
     pos: np.ndarray = None          # fingertip centroid, px
-    index_tip: np.ndarray = None    # slab endpoint, px
     vel: np.ndarray = None          # px/s
     speed: float = 0.0
     direction: np.ndarray = None    # unit vector, zeros under DIR_DEADBAND
-    spread: float = 0.0             # fingertip spread, px
     is_open: bool = True
     extended: int = 0
     last_t: float = 0.0
     missing: int = 0                # consecutive frames unseen
     _f_pos: OneEuro = field(default_factory=OneEuro, repr=False)
-    _f_tip: OneEuro = field(default_factory=OneEuro, repr=False)
-    _f_spread: OneEuro = field(default_factory=OneEuro, repr=False)
     _gesture: dict = field(default_factory=_new_gesture_entry, repr=False)
 
 
@@ -503,7 +488,7 @@ class HandTracker:
 
     Filters are seeded (not lerped) on first sight so a reappearing hand
     never sweeps across the frame, and a short grace window keeps state
-    alive through 1-2 frame mediapipe dropouts so the overlay doesn't pop
+    alive through 1-2 frame mediapipe dropouts so the readouts don't pop
     on re-lock.
     """
 
@@ -517,9 +502,6 @@ class HandTracker:
                 hs = self.hands[label] = HandState(label=label)
             hs.missing = 0
             hs.pos = hs._f_pos(obs["centroid"], now)
-            hs.index_tip = hs._f_tip(obs["index_tip"], now)
-            hs.spread = float(hs._f_spread(
-                np.array([obs["spread"]], dtype=np.float32), now)[0])
             hs.vel = hs._f_pos.dx_hat.copy()
             hs.speed = float(np.linalg.norm(hs.vel))
             hs.direction = (hs.vel / hs.speed if hs.speed >= DIR_DEADBAND
@@ -559,38 +541,12 @@ def assign_labels(entries, tracker):
     return out
 
 
-def slab_quad(p1, p2, half_thickness, extend, tilt):
-    """Quad ordered TL, TR, BR, BL along the p1->p2 axis. The 'top' edge
-    is narrowed and pulled in, which reads as the plane tipping away."""
-    p1, p2 = np.array(p1, dtype=np.float32), np.array(p2, dtype=np.float32)
-    direction = p2 - p1
-    length = float(np.linalg.norm(direction)) + 1e-6
-    unit = direction / length
-    perp = np.array([-unit[1], unit[0]], dtype=np.float32)
-
-    p1e, p2e = p1 - unit * extend, p2 + unit * extend
-    mid = (p1e + p2e) * 0.5
-
-    near = perp * half_thickness
-    shrink = 1.0 - (tilt if TILT_ON else 0.0)
-    far = perp * (half_thickness * shrink)
-
-    def narrow(pt):
-        return mid + (pt - mid) * shrink
-
-    tl = narrow(p1e) - far
-    tr = narrow(p2e) - far
-    br = p2e + near
-    bl = p1e + near
-    return np.array([tl, tr, br, bl], dtype=np.float32)
-
-
 _ghost_buf = np.empty((FRAME_H, FRAME_W, 3), dtype=np.uint8)
 
 
 def apply_trails(output, prev, decay=TRAIL_DECAY):
     """Composite a decayed copy of the previous frame under the current one
-    using a lighten blend, so bright slab pixels smear but the plain webcam
+    using a lighten blend, so the bright mask smears but the plain webcam
     background stays sharp. Motion is what stops a viewer scrolling past.
     Runs uint8-in/uint8-out through a preallocated buffer: no per-frame
     allocation, identical output to the float version."""
@@ -601,31 +557,6 @@ def apply_trails(output, prev, decay=TRAIL_DECAY):
     return output
 
 
-def draw_soft_outline(output, draw_fn, color=None, bbox=None):
-    """Glow stroke around a shape. The blur pass runs inside the shape's
-    bounding box: three full-frame passes per hand was the sleeper cost at
-    HD. draw_fn(img, color, thickness, off) must draw the shape shifted by
-    the (x, y) offset so it lands correctly inside the ROI."""
-    color = color or OUTLINE_COLOR
-    h, w = output.shape[:2]
-    if bbox is None:
-        x0, y0, x1, y1 = 0, 0, w, h
-    else:
-        margin = 18  # ~3 sigma of the blur plus the stroke width
-        x0 = max(int(bbox[0]) - margin, 0)
-        y0 = max(int(bbox[1]) - margin, 0)
-        x1 = min(int(bbox[2]) + margin, w)
-        y1 = min(int(bbox[3]) + margin, h)
-    if x1 <= x0 or y1 <= y0:
-        return
-    roi = output[y0:y1, x0:x1]
-    glow = np.zeros_like(roi)
-    draw_fn(glow, color, 6, (-x0, -y0))
-    glow = cv2.GaussianBlur(glow, (0, 0), 5)
-    cv2.add(roi, cv2.convertScaleAbs(glow, alpha=0.6), dst=roi)
-    draw_fn(output, color, 1, (0, 0))
-
-
 def edge_color(paper_color):
     """Pull the stroke toward the live paper tone so the frame shifts with
     the palette crossfade instead of sitting there as inert white."""
@@ -634,122 +565,78 @@ def edge_color(paper_color):
 
 
 # ---------------------------------------------------------------------------
-# Design 1: Slab (two hands)
+# Mask compositing
 # ---------------------------------------------------------------------------
-def draw_slab(frame, output, hand_a, hand_b, w, h, ink_color, paper_color, t):
-    # x-sort AFTER filtering: each hand's filter history stays its own even
-    # when the hands cross, so the quad flips orientation without the two
-    # smoothing histories bleeding into each other.
-    p1, p2 = hand_a.index_tip, hand_b.index_tip
-    if p2[0] < p1[0]:
-        p1, p2 = p2, p1
+def mask_roi(pose, mask, scale, w, h):
+    """The frame rectangle a mask is allowed to touch, derived from the
+    canonical extent the mask itself declares. Clipped to the frame; None if
+    it has left the frame entirely."""
+    x0, y0, x1, y1 = pose.bbox(mask.corners(), scale, pad=MASK_ROI_PAD)
+    x0, y0 = max(x0, 0), max(y0, 0)
+    x1, y1 = min(x1, w), min(y1, h)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+    return x0, y0, x1, y1
 
-    quad = slab_quad(p1, p2,
-                     BAND_HALF_THICKNESS * SIZE_MULT, BAND_EXTEND, SLAB_TILT)
 
-    # Rectified panel size: generous so dots stay crisp after warp, but never
-    # larger than the frame -- styling pixels that can't be displayed is waste.
-    span = float(np.linalg.norm(quad[2] - quad[3]))
-    pw = int(np.clip(span, 160, FRAME_W))
-    ph = int(np.clip(BAND_HALF_THICKNESS * 2 * SIZE_MULT, 120, FRAME_H))
+def mask_texture(frame, mask, pose, scale, roi, ink_color, paper_color, t):
+    """The styled camera feed the mask's plates are filled with, as an
+    ROI-sized image with only the mask's declared texture box actually styled.
 
-    dst = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
-    M = cv2.getPerspectiveTransform(quad, dst)
+    Styling is the most expensive thing a frame does here, and the mask's
+    extent is much larger than its plates -- the floating holo segments reach
+    well outside the head. So the buffer is ROI-sized, which keeps indexing in
+    `MaskCanvas.fill` trivial, but the pass runs over the smaller box.
 
-    # 1. rectify what's behind the slab
-    panel = cv2.warpPerspective(frame, M, (pw, ph), flags=cv2.INTER_LINEAR)
-    gray = _clahe.apply(cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY))
+    The seam that splits thermal from halftone sits at the *styled* box's
+    middle, which over a face lands just below the eyes: contour bands across
+    the brow and eyes, dot screen over the nose, mouth and jaw.
+    """
+    corners = mask.texture_corners()
+    if corners is None:
+        return None
+    x0, y0, x1, y1 = roi
+    tx0, ty0, tx1, ty1 = pose.bbox(corners, scale)
+    tx0, ty0 = max(tx0, x0), max(ty0, y0)
+    tx1, ty1 = min(tx1, x1), min(ty1, y1)
+    if tx1 - tx0 < 2 or ty1 - ty0 < 2:
+        return None
 
-    # 2. style it flat (dots stay perfectly regular in panel space)
-    styled = style_panel(gray, ink_color, paper_color, t)
+    gray = _clahe.apply(cv2.cvtColor(frame[ty0:ty1, tx0:tx1], cv2.COLOR_BGR2GRAY))
+    texture = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.uint8)
+    texture[ty0 - y0:ty1 - y0, tx0 - x0:tx1 - x0] = style_panel(
+        gray, ink_color, paper_color, t)
+    return texture
 
-    # Depth shading: the far edge (top of the panel) is further from the
-    # viewer, so darken it, and run a soft specular band across the middle.
-    # Without this the plane is perspective-correct but lit dead flat, which
-    # reads as a sticker pasted on the frame rather than a surface in it.
-    if DEPTH_SHADE > 0:
-        ramp = np.linspace(1.0 - DEPTH_SHADE, 1.0, ph, dtype=np.float32)
-        spec = 1.0 + 0.22 * np.exp(-((np.linspace(0, 1, ph) - 0.62) ** 2) / 0.012)
-        shade = (ramp * spec)[:, None, None]
-        styled = np.clip(styled.astype(np.float32) * shade, 0, 255).astype(np.uint8)
 
-    # 3. warp back onto the quad, compositing only inside the quad's bounding
-    #    box. The warp, the mask blur and the float composite all ran on the
-    #    full frame for a shape that usually covers a fraction of it. The
-    #    margin is wider than the feather kernel, so the blurred mask is
-    #    already zero at the ROI border and the crop composites identically.
-    margin = FEATHER_KSIZE + 2
-    x0 = max(int(np.floor(quad[:, 0].min())) - margin, 0)
-    y0 = max(int(np.floor(quad[:, 1].min())) - margin, 0)
-    x1 = min(int(np.ceil(quad[:, 0].max())) + margin, w)
-    y1 = min(int(np.ceil(quad[:, 1].max())) + margin, h)
-    if x1 <= x0 or y1 <= y0:
+def draw_mask(frame, output, mask, pose, anim, scale, particles,
+              ink_color, paper_color, t):
+    """Render a mask into an ROI of `output`.
+
+    Everything -- the styled texture, the plate and emissive buffers, the
+    bloom -- is ROI-sized. At HD a face covers maybe a fifth of the frame, and
+    the bloom blur is the most expensive step in here, so the difference
+    between this and a full-frame pass is most of the frame budget.
+    """
+    h, w = frame.shape[:2]
+    roi = mask_roi(pose, mask, scale, w, h)
+    if roi is None:
         return
+    x0, y0, x1, y1 = roi
 
-    # Panel -> ROI in one step: WARP_INVERSE_MAP takes a destination->source
-    # matrix, which here is M composed with the ROI translation, so neither an
-    # explicit np.linalg.inv nor a full-frame intermediate is needed.
-    to_roi = M @ np.array([[1.0, 0.0, x0], [0.0, 1.0, y0], [0.0, 0.0, 1.0]])
-    warped = cv2.warpPerspective(styled, to_roi, (x1 - x0, y1 - y0),
-                                 flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    texture = None
+    if TEXTURE_ON:
+        texture = mask_texture(frame, mask, pose, scale, roi,
+                               ink_color, paper_color, t)
 
-    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-    cv2.fillConvexPoly(mask, (quad - np.float32((x0, y0))).astype(np.int32), 255)
-    alpha = (cv2.blur(mask, (FEATHER_KSIZE, FEATHER_KSIZE)).astype(np.float32) / 255.0)[:, :, None]
-
-    roi = output[y0:y1, x0:x1]
-    np.copyto(roi, np.clip(roi.astype(np.float32) * (1 - alpha)
-                           + warped.astype(np.float32) * alpha, 0, 255).astype(np.uint8))
-
-    draw_soft_outline(
-        output,
-        lambda img, color, thickness, off: cv2.polylines(
-            img, [(quad + np.float32(off)).astype(np.int32)], True, color,
-            thickness, lineType=cv2.LINE_AA),
-        color=edge_color(paper_color),
-        bbox=(quad[:, 0].min(), quad[:, 1].min(),
-              quad[:, 0].max(), quad[:, 1].max()),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Design 2: Spotlight (one hand)
-# ---------------------------------------------------------------------------
-def draw_spotlight(frame, output, hand, w, h, ink_color, paper_color, t):
-    base = SPOTLIGHT_BASE_RADIUS if hand.is_open else FIST_BASE_RADIUS
-    gain = SPOTLIGHT_SPREAD_GAIN if hand.is_open else FIST_SPREAD_GAIN
-
-    # pos and spread are already One-Euro filtered by the tracker; the old
-    # separate radius EMA is gone.
-    radius = (base + hand.spread * gain) * SIZE_MULT
-    cx, cy = hand.pos
-
-    x0 = max(int(cx - radius - ROI_PADDING), 0)
-    y0 = max(int(cy - radius - ROI_PADDING), 0)
-    x1 = min(int(cx + radius + ROI_PADDING), w)
-    y1 = min(int(cy + radius + ROI_PADDING), h)
-    if x1 <= x0 or y1 <= y0:
-        return
-
-    roi = frame[y0:y1, x0:x1]
-    roi_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-    cv2.circle(roi_mask, (int(cx - x0), int(cy - y0)), int(radius), 255, -1)
-
-    gray = _clahe.apply(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY))
-    styled = style_panel(gray, ink_color, paper_color, t).astype(np.float32)
-
-    alpha = (cv2.blur(roi_mask, (FEATHER_KSIZE, FEATHER_KSIZE)).astype(np.float32) / 255.0)[:, :, None]
-    blended = roi.astype(np.float32) * (1 - alpha) + styled * alpha
-    output[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
-
-    draw_soft_outline(
-        output,
-        lambda img, color, thickness, off: cv2.circle(
-            img, (int(cx + off[0]), int(cy + off[1])), int(radius), color,
-            thickness, lineType=cv2.LINE_AA),
-        color=edge_color(paper_color),
-        bbox=(cx - radius, cy - radius, cx + radius, cy + radius),
-    )
+    canvas = MaskCanvas(y1 - y0, x1 - x0)
+    ctx = masks.RenderContext(pose=pose, anim=anim, scale=scale, origin=(x0, y0),
+                              accents=accent_set(ink_color, paper_color),
+                              texture=texture, particles=particles)
+    mask.render(canvas, ctx)
+    canvas.glitch_rows(anim.glitch, seed=int(t * 90.0))
+    canvas.composite(output[y0:y1, x0:x1], fade=pose.alpha,
+                     bloom_strength=BLOOM_STRENGTH)
 
 
 # ---------------------------------------------------------------------------
@@ -828,10 +715,11 @@ def new_rift_state():
         "telemetry": {},                          # label -> (x, y, speed, is_open)
         "fps": 0.0,                               # smoothed, from unclamped dt
         "paused": False,
+        "mask": None,                             # label / scale / lock readout
     }
 
 
-def update_rift_state(state, hand_states, t, dt):
+def update_rift_state(state, hand_states, t, dt, face=None):
     """Pure math, no drawing: smoothed focus/energy, state-change flash,
     idle heal, per-hand indicator eases. Framerate-independent."""
     raw_dt = float(dt)
@@ -855,6 +743,15 @@ def update_rift_state(state, hand_states, t, dt):
         peak = max(h.speed for h in hand_states)
         state["idle_since"] = None
         scale_target, scale_tau = 1.0, 0.4    # rifts crack back open fast
+    elif face is not None:
+        # No hands but a face on screen: let the head drive the parallax
+        # instead of dropping into the idle drift, so the interface stays
+        # attached to the person rather than to the gesture.
+        target = np.array([np.clip(face[0], -1.0, 1.0),
+                           np.clip(face[1], -1.0, 1.0)], dtype=np.float32) * 0.6
+        peak = 0.0
+        state["idle_since"] = None
+        scale_target, scale_tau = 1.0, 0.8
     else:
         if state["idle_since"] is None:
             state["idle_since"] = t
@@ -905,6 +802,42 @@ def update_rift_state(state, hand_states, t, dt):
             ui["fill"] = float(ease(ui["fill"], 0.0, 0.15))
             if ui["fill"] < 0.01:
                 del state["hand_ui"][label]
+
+
+def _mask_readout(canvas, state, key_col):
+    """Mask name, live scale and lock state, under the hand telemetry.
+
+    Once your hands are outside the mask's ROI the gesture leaves no mark on
+    the picture at all, so without this row there is no way to tell a latched
+    pinch from a lost one.
+    """
+    info = state.get("mask")
+    if not info:
+        cv2.putText(canvas, "M ---------- ----- ----", (256, 886), _FONT, 1.0,
+                    CHROME_LO, 1, cv2.LINE_AA)
+        return
+
+    lock = info.get("lock", 0.0)
+    pinching = bool(info.get("pinching"))
+    cv2.putText(canvas, "M", (256, 886), _FONT, 1.0, CHROME_MID, 1, cv2.LINE_AA)
+    cv2.putText(canvas, f"{info['label']:<10} x{info['scale']:.2f}", (276, 886),
+                _FONT, 1.0, CHROME_HI if lock > 0.5 else CHROME_MID, 1, cv2.LINE_AA)
+    cv2.putText(canvas, "LOCK" if lock > 0.5 else "SEEK", (462, 886), _FONT, 1.0,
+                key_col if lock > 0.5 else CHROME_LO, 1, cv2.LINE_AA)
+    cv2.rectangle(canvas, (516, 876), (560, 886),
+                  key_col if pinching else CHROME_LO, -1 if pinching else 1)
+
+    # Scale gauge on the rail, with a tick at unity so you can find your way
+    # back to it by eye after a gesture has taken it somewhere odd.
+    y0, y1 = 560, 820
+    span = MAX_SCALE - MIN_SCALE
+    cv2.line(canvas, (110, y0), (110, y1), CHROME_LO, 1)
+    unity = int(y1 - (1.0 - MIN_SCALE) / span * (y1 - y0))
+    cv2.line(canvas, (104, unity), (116, unity), CHROME_MID, 1)
+    y = int(y1 - (float(np.clip(info["scale"], MIN_SCALE, MAX_SCALE)) - MIN_SCALE)
+            / span * (y1 - y0))
+    cv2.rectangle(canvas, (105, y - 3), (115, y + 3),
+                  key_col if pinching else CHROME_HI, -1)
 
 
 def compose_rift(canvas, frame, state, t, ink_color, paper_color):
@@ -1002,7 +935,8 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
     bdx, bdy = int(round(-4 * focus[0])), int(round(-3 * focus[1]))
     _bracket(canvas, (1542 + bdx, 782 + bdy), 32, 2, CHROME_HI, "br")
 
-    # 8. Telemetry: four text clusters total, zero-padded so columns hold.
+    # 8. Telemetry: the two hands, then the mask row. Zero-padded so the
+    #    columns hold still as the numbers change.
     for i, label in enumerate(("Left", "Right")):
         yb = 838 + i * 24
         entry = state["telemetry"].get(label)
@@ -1017,6 +951,7 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
         else:
             cv2.putText(canvas, f"{tag} ---- ---- ----- ----", (256, yb),
                         _FONT, 1.0, CHROME_LO, 1, cv2.LINE_AA)
+    _mask_readout(canvas, state, key_col)
 
     # Hand-count squares + open/fist ticks, bottom-right.
     for i, label in enumerate(("Left", "Right")):
@@ -1057,8 +992,9 @@ def compose_rift(canvas, frame, state, t, ink_color, paper_color):
 # Setup
 # ---------------------------------------------------------------------------
 mp_hands = mp.solutions.hands
+mp_face_mesh = mp.solutions.face_mesh
 
-WIN_NAME = "rift // hand tracker"
+WIN_NAME = "rift // ar visor"
 
 
 def open_camera(index=0):
@@ -1086,13 +1022,18 @@ def window_closed(name):
 
 def handle_key(key):
     """Apply a runtime control. Returns False when it is time to quit."""
-    global SIZE_MULT, DOT_CELL, TILT_ON, PALETTE_TARGET, PAUSED
+    global SIZE_MULT, DOT_CELL, TEXTURE_ON, PALETTE_TARGET, PAUSED
+    global MASK_NAME, SCALE_RESET
     if key in (ord('q'), 27):        # q or Esc
         return False
     if key == ord(' '):
         PAUSED = not PAUSED
     elif key == ord('p'):
         PALETTE_TARGET += PALETTE_PERIOD
+    elif key == ord('m'):
+        MASK_NAME = masks.next_name(MASK_NAME)
+    elif key == ord('r'):
+        SCALE_RESET = True
     elif key == ord('['):
         SIZE_MULT = max(0.4, SIZE_MULT - 0.1)
     elif key == ord(']'):
@@ -1104,23 +1045,58 @@ def handle_key(key):
         DOT_CELL = min(20, DOT_CELL + 1)
         _dist_cache.clear()
     elif key == ord('t'):
-        TILT_ON = not TILT_ON
+        TEXTURE_ON = not TEXTURE_ON
     return True
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Hand-reactive thermal / halftone webcam filter.")
+        description="Cyberpunk AR face mask over a hand-driven rift interface.")
     parser.add_argument("--camera", type=int, default=0, metavar="N",
                         help="camera index to open (default: 0)")
     parser.add_argument("--no-mirror", action="store_true",
                         help="don't flip the feed horizontally")
+    parser.add_argument("--mask", default="cyberpunk", choices=masks.names(),
+                        help="mask to start with (default: cyberpunk)")
+    parser.add_argument("--hand-stride", type=int, default=2, metavar="N",
+                        help="run hand tracking every Nth frame (default: 2). "
+                             "Hands cost ~17ms whenever none are in view, "
+                             "because the palm detector re-runs every frame; "
+                             "the face and the mask do not have to wait for "
+                             "that. 1 for the lowest gesture latency.")
     return parser.parse_args(argv)
 
 
+def hand_observations(results, w, h):
+    """Mediapipe hand results -> observation entries keyed by handedness.
+
+    Keyed by handedness rather than by list position, because mediapipe
+    reorders the list between frames and keying by index would swap each
+    hand's filter history onto the other one. The raw landmark array rides
+    along in the observation so the pinch tracker sees exactly the hand that
+    label assignment settled on.
+    """
+    entries = []
+    if not results.multi_hand_landmarks:
+        return entries
+    for i, hand in enumerate(results.multi_hand_landmarks):
+        label = None
+        if results.multi_handedness and i < len(results.multi_handedness):
+            label = results.multi_handedness[i].classification[0].label
+        lm = hand.landmark
+        entries.append((label or f"hand{i}", {
+            "centroid": fingertip_centroid(lm, w, h),
+            "extended": count_extended(lm, w, h),
+            "pts": arface_face.landmark_array(lm, w, h),
+        }))
+    return entries
+
+
 def main(argv=None):
-    global PALETTE_SHIFT
+    global PALETTE_SHIFT, MASK_NAME, SCALE_RESET
     args = parse_args(argv)
+    MASK_NAME = args.mask
+    stride = max(int(args.hand_stride), 1)
 
     hands = mp_hands.Hands(
         max_num_hands=2,
@@ -1128,13 +1104,32 @@ def main(argv=None):
         min_detection_confidence=0.6,   # fewer false palms stealing a hand slot
         min_tracking_confidence=0.5,    # NOT higher: forcing re-detection causes snaps
     )
+    # refine_landmarks stays off: the iris landmarks it adds cost several ms a
+    # frame and nothing here reads them. The pose comes from rigid bone
+    # landmarks, and the visor covers the eyes anyway.
+    face_mesh = mp_face_mesh.FaceMesh(
+        max_num_faces=1,
+        refine_landmarks=False,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
     cap = open_camera(args.camera)
     cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WIN_NAME, 1280, 736)  # fits a 13" screen; buffer stays 1600x920
 
     tracker = HandTracker()
+    face_tracker = arface_face.FaceTracker()
+    pinches = PinchTracker()
+    pinch_scale = TwoHandPinchScale()
+    scale_ctl = ScaleController()
+    clock = AnimationClock()
+    particles = ParticleField()
+    mask = masks.create(MASK_NAME)
+
     rift_state = new_rift_state()
     trail_prev = None
+    hand_states = []
+    span = PinchSpan(False, 0.0, 1.0, 0)
     # Seeded so the pause branch has something coherent to hold if the very
     # first frames are paused.
     output, t = None, 0.0
@@ -1144,9 +1139,11 @@ def main(argv=None):
     # would spike all of them at once.
     start_time = time.perf_counter()
     prev_now = start_time
+    frame_no = 0
 
-    print("Gestures: two open hands = slab | curl a fist = spotlight (tight)")
-    print("q/Esc=quit  space=hold  p=palette  [ ]=overlay size  - ==dot size  t=tilt")
+    print("Pinch thumb+index on BOTH hands, then move your hands apart to resize.")
+    print("q/Esc=quit  space=hold  p=palette  m=mask  [ ]=size  r=reset  "
+          "- ==dot size  t=texture")
 
     try:
         while True:
@@ -1177,56 +1174,71 @@ def main(argv=None):
             frame_dt = now - prev_now
             prev_now = now
             t = now - start_time
+            frame_no += 1
             PALETTE_SHIFT += ((PALETTE_TARGET - PALETTE_SHIFT)
                               * (1.0 - np.exp(-frame_dt / PALETTE_STEP_TAU)))
             ink_color, paper_color = riso_colors(t)
 
+            if mask.name != MASK_NAME:
+                mask = masks.create(MASK_NAME)
+            if SCALE_RESET:
+                pinch_scale.reset(1.0)
+                SCALE_RESET = False
+
             # INTER_AREA: default linear aliases at a 0.5x downscale. Marking
             # the RGB copy non-writeable lets the legacy solutions API skip an
-            # internal copy.
+            # internal copy; both models read the same buffer.
             small = cv2.resize(frame, (0, 0), fx=PROC_SCALE, fy=PROC_SCALE,
                                interpolation=cv2.INTER_AREA)
             rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
             rgb.flags.writeable = False
-            results = hands.process(rgb)
+
+            face_results = face_mesh.process(rgb)
+            faces = face_results.multi_face_landmarks
+            pose = face_tracker.update(faces[0].landmark if faces else None,
+                                       w, h, now, frame_dt)
+
+            # Hands run at a fraction of the face rate by default. The scale
+            # gesture is filtered and eased downstream, so 30Hz of it is
+            # indistinguishable from 60, while the mask -- which has to stay
+            # welded to a moving head -- gets every frame. On a skipped frame
+            # nothing hand-related is touched at all, so no filter sees a
+            # phantom sample and no grace counter advances early.
+            if frame_no % stride == 0:
+                hand_results = hands.process(rgb)
+                observations = assign_labels(hand_observations(hand_results, w, h),
+                                             tracker)
+                hand_states = sorted(tracker.update(observations, now).values(),
+                                     key=lambda hs: hs.label)
+                pinch_state = pinches.update(
+                    {label: obs["pts"] for label, obs in observations.items()}, now)
+                target, span = pinch_scale.update(pinch_state)
+            else:
+                target = pinch_scale.target
+
+            scale = scale_ctl.update(target, frame_dt) * SIZE_MULT
 
             output = frame.copy()
-
-            # Observations keyed by handedness ("Left"/"Right") rather than
-            # list position -- mediapipe reorders the list between frames, and
-            # keying by index would swap each hand's filter history onto the
-            # other one.
-            obs_entries = []
-            if results.multi_hand_landmarks:
-                for i, hand in enumerate(results.multi_hand_landmarks):
-                    label = None
-                    if results.multi_handedness and i < len(results.multi_handedness):
-                        label = results.multi_handedness[i].classification[0].label
-                    lm = hand.landmark
-                    obs_entries.append((label or f"hand{i}", {
-                        "centroid": fingertip_centroid(lm, w, h),
-                        "index_tip": landmark_pt(lm, INDEX_TIP_ID, w, h),
-                        "spread": fingertip_spread(lm, w, h),
-                        "extended": count_extended(lm, w, h),
-                    }))
-            observations = assign_labels(obs_entries, tracker)
-            tracked = tracker.update(observations, now)
-            hand_states = sorted(tracked.values(), key=lambda hs: hs.label)
-
-            if len(hand_states) >= 2 and all(hs.is_open for hs in hand_states[:2]):
-                # Both hands open -> the slab stretches between the index tips.
-                draw_slab(frame, output, hand_states[0], hand_states[1], w, h,
+            anim = clock.sample(t, frame_dt, rift_state["energy"])
+            motes = particles.update(frame_dt, rift_state["energy"])
+            if pose is not None:
+                draw_mask(frame, output, mask, pose, anim, scale, motes,
                           ink_color, paper_color, t)
-            else:
-                # Anything curled -> one spotlight per hand, sized by gesture.
-                for hs in hand_states:
-                    draw_spotlight(frame, output, hs, w, h,
-                                   ink_color, paper_color, t)
 
             output = apply_trails(output, trail_prev)
             trail_prev = output.copy()
 
-            update_rift_state(rift_state, hand_states, t, frame_dt)
+            face_focus = None
+            if pose is not None and pose.tracked:
+                cx, cy = pose.to_frame([arface_face.CANON_CENTER])[0]
+                face_focus = ((cx - w / 2) / (w / 2), (cy - h / 2) / (h / 2))
+            update_rift_state(rift_state, hand_states, t, frame_dt, face=face_focus)
+            rift_state["mask"] = {
+                "label": mask.label,
+                "scale": float(scale),
+                "lock": float(pose.alpha) if pose is not None else 0.0,
+                "pinching": span.engaged,
+            }
             display = compose_rift(RIFT_CANVAS, output, rift_state, t,
                                    ink_color, paper_color)
             cv2.imshow(WIN_NAME, display)
@@ -1237,10 +1249,11 @@ def main(argv=None):
         print()
     finally:
         # Runs on exceptions too: without it a crash mid-loop leaves the camera
-        # claimed and the mediapipe graph open until the process is killed.
+        # claimed and the mediapipe graphs open until the process is killed.
         cap.release()
         cv2.destroyAllWindows()
         hands.close()
+        face_mesh.close()
 
 
 if __name__ == "__main__":

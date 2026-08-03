@@ -1,13 +1,12 @@
 """Hand identity across frames. mediapipe reorders its list and occasionally
-mislabels, and every one of those quirks shows up on screen as an overlay
-snapping between hands, so the tracker's job is to absorb them."""
+mislabels, and every one of those quirks shows up on screen -- as telemetry
+snapping between hands, or as the pinch gesture pairing up the wrong two
+fingertips -- so the tracker's job is to absorb them."""
 import numpy as np
 
 
-def obs(centroid, tip=None, spread=120.0, extended=5):
+def obs(centroid, extended=5):
     return {"centroid": np.array(centroid, dtype=np.float32),
-            "index_tip": np.array(tip if tip is not None else centroid, dtype=np.float32),
-            "spread": spread,
             "extended": extended}
 
 

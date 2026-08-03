@@ -1,48 +1,44 @@
-"""Slab quad construction and the rift compositor's clipped blit."""
+"""Canonical-space transforms and the rift compositor's clipped blit."""
 import numpy as np
+import pytest
+
+from arface.face import apply_affine, solve_affine
 
 
-def test_quad_is_ordered_tl_tr_br_bl(m):
-    """draw_slab hands this straight to getPerspectiveTransform, which will
-    happily produce a folded quad if the winding is wrong."""
-    quad = m.slab_quad((200, 400), (800, 400), 100, 50, 0.4)
-    tl, tr, br, bl = quad
-    assert tl[0] < tr[0] and bl[0] < br[0]
-    assert tl[1] < bl[1] and tr[1] < br[1]
+def test_apply_affine_matches_the_matrix_it_was_given():
+    a = np.array([[2.0, 0.5, 100.0], [-0.25, 3.0, 40.0]], dtype=np.float32)
+    got = apply_affine(a, [(1.0, 2.0), (-3.0, 0.5)])
+    assert np.allclose(got[0], (2.0 + 1.0 + 100.0, -0.25 + 6.0 + 40.0))
+    assert np.allclose(got[1], (-6.0 + 0.25 + 100.0, 0.75 + 1.5 + 40.0))
 
 
-def test_tilt_narrows_the_far_edge(m):
-    m.TILT_ON = True
-    quad = m.slab_quad((200, 400), (800, 400), 100, 50, 0.4)
-    far = np.linalg.norm(quad[1] - quad[0])
-    near = np.linalg.norm(quad[2] - quad[3])
-    assert far < near
+def test_apply_affine_takes_a_single_point():
+    a = np.array([[1.0, 0.0, 5.0], [0.0, 1.0, 7.0]], dtype=np.float32)
+    assert np.allclose(apply_affine(a, (2.0, 3.0))[0], (7.0, 10.0))
 
 
-def test_tilt_off_gives_a_flat_band(m):
-    m.TILT_ON = False
-    quad = m.slab_quad((200, 400), (800, 400), 100, 50, 0.4)
-    assert np.isclose(np.linalg.norm(quad[1] - quad[0]),
-                      np.linalg.norm(quad[2] - quad[3]))
+def test_solve_affine_inverts_apply_affine():
+    """Round trip: push the fit anchors through a matrix, solve, get it back.
+    Everything the mask draws hangs off this being exact."""
+    from arface.face import CANON, FIT_POINTS
+
+    want = np.array([[62.0, 7.0, 640.0], [-9.0, 71.0, 300.0]], dtype=np.float32)
+    canon = np.array([CANON[name] for _, name in FIT_POINTS], dtype=np.float32)
+    got = solve_affine(apply_affine(want, canon))
+    assert np.allclose(got, want, atol=1e-3)
 
 
-def test_quad_extends_past_the_fingertips(m):
-    """BAND_EXTEND runs the plane out beyond the hands so it reads as a
-    surface passing through them, not a bar strung between them."""
-    m.TILT_ON = False
-    extend = 50
-    quad = m.slab_quad((200, 400), (800, 400), 100, extend, 0.0)
-    assert quad[:, 0].min() < 200 - extend + 1
-    assert quad[:, 0].max() > 800 + extend - 1
+def test_solve_affine_averages_rather_than_interpolating():
+    """Twelve correspondences, six unknowns: an over-determined fit must not
+    pass exactly through points that disagree."""
+    from arface.face import CANON, FIT_POINTS
 
-
-def test_quad_follows_a_diagonal_axis(m):
-    """The band is perpendicular to the p1->p2 axis at any angle."""
-    quad = m.slab_quad((200, 200), (700, 700), 100, 0, 0.0)
-    axis = np.array([700 - 200, 700 - 200], dtype=np.float32)
-    axis /= np.linalg.norm(axis)
-    across = quad[3] - quad[0]                    # bl - tl, the thickness edge
-    assert abs(float(np.dot(across / np.linalg.norm(across), axis))) < 1e-5
+    canon = np.array([CANON[name] for _, name in FIT_POINTS], dtype=np.float32)
+    observed = apply_affine(np.array([[60.0, 0.0, 600.0], [0.0, 60.0, 300.0]],
+                                     dtype=np.float32), canon)
+    observed[0] += (50.0, 0.0)
+    fitted = apply_affine(solve_affine(observed), canon)
+    assert np.linalg.norm(fitted[0] - observed[0]) == pytest.approx(50.0, abs=25.0)
 
 
 def test_blit_clips_at_the_canvas_edge(m):
